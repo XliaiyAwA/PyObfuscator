@@ -1,6 +1,6 @@
 
 
-一款基于 AST 的 Python 代码混淆工具，输入和输出采用 Python 3.11 语法，提供三档混淆预设和 25 项可配置选项。
+一款基于 AST 的 Python 代码混淆工具，输入和输出采用 Python 3.11 语法，提供三档混淆预设和 32 项可配置选项。内置加密常量池（密钥拆分 + 记忆链）、MBA 表达式混淆、通用 CFG 状态机（状态表编码）、运行时派生不透明谓词与可选的异常驱动控制流。
 
 ---
 
@@ -43,19 +43,31 @@ python pyobfuscator.py input.py -l light
 python pyobfuscator.py input.py -l heavy
 
 # 在中度档位基础上开启同形字命名和动态属性
-python pyobfuscator.py input.py -O "+homoglyph-names,+dynamic-attrs"
+python pyobfuscator.py input.py -O=+homoglyph-names,+dynamic-attrs
 
 # 在重度档位基础上关闭导入隐藏
-python pyobfuscator.py input.py -l heavy -O "-import-hide"
+python pyobfuscator.py input.py -l heavy -O=-import-hide
 
 # 关闭默认开启的通用 CFG 状态机
-python pyobfuscator.py input.py -O "-cfg-flatten"
+python pyobfuscator.py input.py -O=-cfg-flatten
 
 # 在轻量档位单独开启函数拆分
-python pyobfuscator.py input.py -l light -O "+function-split"
+python pyobfuscator.py input.py -l light -O=+function-split
 
 # 关闭本轮新增的三个结构变换，回到更保守的输出
-python pyobfuscator.py input.py -O "-cfg-flatten,-function-split,-call-indirect"
+python pyobfuscator.py input.py -O=-cfg-flatten,-function-split,-call-indirect
+
+# 关闭常量池与收尾扫描（字符串回到内联解码）
+python pyobfuscator.py input.py -O=-string-pool,-literal-sweep
+
+# 关闭池记忆链（条目恢复独立解码）
+python pyobfuscator.py input.py -O=-pool-chain
+
+# 在重度档位上开启异常驱动跳转（默认所有档位关闭）
+python pyobfuscator.py input.py -l heavy -O=+exc-flow
+
+# 在轻量档位开启全部新增变换
+python pyobfuscator.py input.py -l light -O=+string-pool,+key-split,+literal-sweep,+mba,+cfg-state-encode,+exc-flow
 
 # 保留文档字符串
 python pyobfuscator.py input.py --keep-doc
@@ -91,7 +103,9 @@ python pyobfuscator.py input.py -q
 | `-选项名` | 强制**关闭**该选项 | `-dead-code` |
 | `选项名`（无前缀） | **取反**该选项（开变关、关变开） | `junk-code` |
 
-可用的选项名见下方代码块（共 25 个）；`strip-docstrings` 不受 `-O` 控制，只能通过 `--keep-doc` 切换。
+> **提示**：以 `-` 开头的选项值建议使用等号形式传参（如 `-O=-dead-code`），避免被 argparse 当作命令行旗标解析。
+
+可用的选项名见下方代码块（共 32 个）；`strip-docstrings` 不受 `-O` 控制，只能通过 `--keep-doc` 切换。
 
 ```
 var-rename, func-rename, class-rename, string-encode,
@@ -100,29 +114,31 @@ container-obfuscate, bytes-obfuscate, junk-code,
 opaque-predicates, dead-code, control-flatten, cfg-flatten,
 function-split, call-indirect, import-hide, homoglyph-names, bool-obscure,
 expr-wrap, binop-wrap, conditional-wrap, dynamic-attrs,
-scramble-annotations, fstring-obfuscate
+scramble-annotations, fstring-obfuscate,
+string-pool, key-split, pool-chain, literal-sweep, mba,
+cfg-state-encode, exc-flow
 ```
 
 **使用示例：**
 
 ```bash
 # 在中度档位基础上，额外开启同形字命名和动态属性
-python pyobfuscator.py input.py -O "+homoglyph-names,+dynamic-attrs"
+python pyobfuscator.py input.py -O=+homoglyph-names,+dynamic-attrs
 
 # 在重度档位基础上，关闭死代码注入和导入隐藏
-python pyobfuscator.py input.py -l heavy -O "-dead-code,-import-hide"
+python pyobfuscator.py input.py -l heavy -O=-dead-code,-import-hide
 
 # 在轻量档位基础上，开启数字混淆和浮点混淆
-python pyobfuscator.py input.py -l light -O "+number-obfuscate,+float-obfuscate"
+python pyobfuscator.py input.py -l light -O=+number-obfuscate,+float-obfuscate
 
 # 在重度档位基础上，关闭默认开启的垃圾代码
-python pyobfuscator.py input.py -l heavy -O "junk-code"
+python pyobfuscator.py input.py -l heavy -O=-junk-code
 
 # 同时开启多个选项
-python pyobfuscator.py input.py -l light -O "+number-obfuscate,+float-obfuscate,+bool-obscure,+opaque-predicates"
+python pyobfuscator.py input.py -l light -O=+number-obfuscate,+float-obfuscate,+bool-obscure,+opaque-predicates
 
 # 在重度档位基础上关闭导入隐藏，同时开启同形字命名
-python pyobfuscator.py input.py -l heavy -O "-import-hide,+homoglyph-names"
+python pyobfuscator.py input.py -l heavy -O=-import-hide,+homoglyph-names
 ```
 
 > **提示**：`-O` 的修改是在档位预设之上叠加的。先加载预设的所有默认值，再按 `-O` 中的指令逐一调整。因此可以用轻量档位 + 手动开启选项的方式，自定义出任意组合。
@@ -147,6 +163,7 @@ python pyobfuscator.py input.py -l heavy -O "-import-hide,+homoglyph-names"
 | 死代码注入 | — | — | ✅ |
 | 控制流扁平化 | — | — | — |
 | 通用 CFG 状态机 | — | ✅ | ✅ |
+| 状态号编码 | — | ✅ | ✅ |
 | 函数拆分 | — | ✅（1 块） | ✅（3 块 + 循环体） |
 | 调用间接化 | — | ✅ | ✅ |
 | 导入隐藏 | — | — | ✅ |
@@ -154,14 +171,21 @@ python pyobfuscator.py input.py -l heavy -O "-import-hide,+homoglyph-names"
 | 表达式包裹 | — | ✅ | ✅ |
 | 二元运算包裹 | — | ✅ | ✅ |
 | 条件表达式重排 | — | ✅ | ✅ |
+| MBA 表达式混淆 | — | ✅ (深度1) | ✅ (深度≤3) |
+| 字符串常量池 | — | ✅ | ✅ |
+| 密钥拆分 | — | ✅ | ✅ |
+| 池记忆链 | — | ✅ | ✅ |
+| 字面量收尾扫描 | — | ✅ | ✅ |
+| 异常驱动跳转 | — | — | — |
 | 类型注解剥离 | — | — | — |
 | f-string 混淆 | — | ✅ | ✅ |
 | 同形字命名 | — | — | — |
 | 动态属性 | — | — | — |
 | 文档字符串移除 | ✅ | ✅ | ✅ |
 
-> 同形字命名 (`homoglyph-names`) 和动态属性 (`dynamic-attrs`) 在所有预设中默认关闭，需通过 `-O` 手动开启。
+> 同形字命名 (`homoglyph-names`)、动态属性 (`dynamic-attrs`) 和异常驱动跳转 (`exc-flow`) 在所有预设中默认关闭，需通过 `-O` 手动开启。
 > 通用 CFG 状态机 (`cfg-flatten`)、函数拆分 (`function-split`)、调用间接化 (`call-indirect`) 在轻量档默认关闭，中度/重度默认开启；重度档的控制流由通用 CFG 承担，不再叠加旧的控制流扁平化。重度档的函数拆分还会把顶层循环体整体外提（`split-loops`），中度/轻量不启用。
+> 常量池 (`string-pool`)、密钥拆分 (`key-split`)、字面量收尾扫描 (`literal-sweep`)、MBA (`mba`) 与状态号编码 (`cfg-state-encode`) 在中度/重度默认开启；这些新变换作用于管线末端，能覆盖前面各 pass 注入的裸字面量。
 
 ---
 
@@ -180,41 +204,53 @@ python pyobfuscator.py input.py -l heavy -O "-import-hide,+homoglyph-names"
 
 | 选项 | 说明 |
 |------|------|
-| `string-encode` | 对字符串常量进行编码，内置 11 个编码器：xor-base64、zlib-base64、hex-xor、split-encode、reverse、shuffle、multi-layer、rot13-base64、hash-verify、zlib-xor、hex-encode。所有编码器都用 16 字节随机密钥的 SHAKE-256 密钥流做逐字节 XOR，再叠加 Base64/hex/分段/反转/乱序/多层等包装。其中 `hex-encode` 未在任何预设中启用，预设实际启用 1/6/10 个 |
-| `string-multi-round` | 多轮链式字符串编码，组合多种编码方法叠加处理，大幅增加解码难度 |
-| `number-obfuscate` | 对整数常量进行混淆，小整数使用 10 种变换，100000 起至 256 位使用带随机掩码的 XOR 拆分 |
-| `float-obfuscate` | 对浮点数常量进行混淆，支持 4 种有效方法：hex 表示、struct 二进制打包、整数除法、数学变换；另有「乘除」分支，实际复用 struct 打包。精确保持位模式不变 |
-| `container-obfuscate` | 用字面量展开或单次求值包裹混淆容器，避免依赖 `list`、`tuple`、`set`、`dict` 的全局绑定 |
-| `bytes-obfuscate` | 对 bytes 常量用 SHAKE-256 密钥流逐字节 XOR，再以 hex 字面量还原为 bytes |
-| `bool-obscure` | 将 `True`/`False` 替换为等价的复杂表达式（如 `1 > 0`、`len([]) > 0`、`(lambda: True)()` 等） |
+| `string-encode` | 对字符串常量进行编码，内置 19 个编码器：xor-base64、zlib-base64、hex-xor、split-encode、reverse、shuffle、multi-layer、rot13-base64、hash-verify、zlib-xor、bit-rot（字节位循环旋转）、interleave（奇偶交错重排）、hex-encode、pair-swap（相邻字节两两交换）、add-cipher（字节模加偏移）、block-reverse（分块反转）、nibble-swap（每字节高低 4 位互换）、byte-not（逐字节取反）、xor-rolling（前缀异或链，密文逐位依赖前一位，阻断逐字节独立解密）。所有编码器都用 16 字节随机密钥，密钥流由逐条随机选择的哈希方案生成（SHAKE-256 / SHAKE-128 / blake2b / MD5 链 / SHA-256 链，各配 4 字节盐并随机叠加滚动掩码），再做逐字节 XOR，最后叠加 Base64/hex/分段/反转/乱序/多层/位旋转/交错/交换/模加/分块反转/半字节/取反/异或链等包装。其中 `hex-encode` 未在任何预设中启用，预设实际启用 1/7/18 个 |
+| `string-multi-round` | 多轮链式字符串编码，组合多种可嵌套解码的编码方法叠加处理（13 种可链式方法），大幅增加解码难度 |
+| `number-obfuscate` | 对整数常量进行混淆，小整数使用 **14 种变换**，100000 起至 256 位使用两条随机选择的大整数路径（掩码 XOR 拆分 / 加掩码双步 `(n ^ k2) - k1`）。中/重档额外启用**复合深度**：先随机生成一层混淆树，再把树内残留的整数字面量递归再混淆一层（值等价替换），得到多层嵌套、需逐层化简的表达式树 |
+| `float-obfuscate` | 对浮点数常量进行混淆，支持 5 种有效方法：hex 表示、struct 二进制打包、整数除法、数学变换、**double 位模式拆分**（8 字节位模式拆成两个 32 位整数分别经整数混淆，运行期重组，精确往返）；另有「乘除」分支，实际复用 struct 打包。零值混淆的两个操作数也会各自走一遍整数混淆。精确保持位模式不变 |
+| `bytes-obfuscate` | 对 bytes 常量用随机方案的哈希密钥流逐字节 XOR（与字符串编码共用多哈希密钥流体系），再以 hex 字面量还原为 bytes |
+| `bool-obscure` | 将 `True`/`False` 替换为等价的复杂表达式，真/假各 25 种模板（数值恒等式、`int(str(n))`/`str().isdigit()` 往返、集合/索引/`abs`/`divmod` 变换等），全部保证不抛异常 |
+| `container-obfuscate` | 容器混淆，全部变换逐值等价且不依赖 `list`/`tuple`/`set`/`dict` 的全局绑定：list 随机选用星号展开 / 随机切分点拼接（`(lambda _s: [*_s[:k], *_s[k:]])(l)`，整个显示表达式只求值一次） / 反转展开再反转还原；非空 tuple 新增同款三种形式（切分拼接同样只求值一次，避免元素重复求值）；set 随机选用星号展开 `{*s}` 或表达式包裹；dict 随机选用单层展开 `{**d}`、双层展开 `{**d, **{}}` 或推导式重建 `{k: v for k, v in d.items()}`（键序不变） |
 
 ### 控制流混淆
 
 | 选项 | 说明 |
 |------|------|
-| `control-flatten` | 旧版控制流扁平化：显式开启时对顺序函数体使用 `while` + 乱序 `if/elif` 或 `match` 派发。与 `cfg-flatten` 同时开启时自动让位给通用 CFG，避免重复降级。 |
-| `cfg-flatten` | 通用 CFG 状态机：把 `if`/`while`/`for`/`async for`（含 `else`、`break`、`continue`、`return`、`raise`）降级为随机状态号 + 乱序派发，支持嵌套控制流、`yield`/`yield from` 与生成器。循环体里的 `try`/`with`/`match` 含 `break`/`continue` 时，该循环整体保留为原子块、其余代码继续降级（不再整函数跳过）。`locals()`/`vars()`/`eval()`/`exec()`/`super()`、`__class__`、块数超限或语句过少时按函数局部跳过。中度/重度默认开启；重度额外加入诱饵块、二叉判定树派发、真值/不透明循环守卫与更大块数上限。 |
+| `control-flatten` | 旧版控制流扁平化：显式开启时对顺序函数体使用 `while` + 乱序派发。派发器随机选用三种形式之一：嵌套 `if/elif` 链、`match` 派发、二叉判定树派发；循环守卫与通用 CFG 共享 11 种恒真不变式变体（`!=`/`>`/真值/平方/或自反/与自反/取负/自除/左移/倍加同值/模 2 归属）。与 `cfg-flatten` 同时开启时自动让位给通用 CFG，避免重复降级。 |
+| `cfg-flatten` | 通用 CFG 状态机：把 `if`/`while`/`for`/`async for`（含 `else`、`break`、`continue`、`return`、`raise`）降级为随机状态号 + 乱序派发，支持嵌套控制流、`yield`/`yield from` 与生成器。循环体里的 `try`/`with`/`match` 含 `break`/`continue` 时，该循环整体保留为原子块、其余代码继续降级（不再整函数跳过）。`locals()`/`vars()`/`eval()`/`exec()`/`super()`、`__class__`、块数超限或语句过少时按函数局部跳过。派发器在 if 链 / `match` / 二叉判定树之外新增**分桶派发**（块数 ≥12 时按概率启用：先按 `s & mask` 粗分桶、桶内再精确匹配，打乱线性链结构）；非表模式按概率启用 **mask-map 状态域镜像**——全部状态号与每函数随机掩码异或后落盘，赋值与派发都在编码域进行，文件中不出现可比较的裸状态值。相邻简单语句按概率合并为同一状态块（每块 2–3 条），使控制流图块粒度不均匀；守卫扩至 11 种恒真不变式变体（`!=`/`>`/真值/平方/或自反/与自反/取负/自除/左移/倍加同值/模 2 归属，另含按概率启用的按位自反恒等）。重度额外加入多样化诱饵块（复用 17 种死代码伪造模式、随机指向真实块）、二叉判定树派发与更大块数上限。中度/重度默认开启。 |
 | `function-split` | 块级函数拆分：把函数体前段按语句块外提为嵌套辅助函数。只读变量靠闭包读取；"先读后写/条件写"的变量作为参数传入（仅限调用点必然已绑定的局部名），写入变量作为返回值写回。重度还会把顶层循环体整体外提为辅助函数（`split-loops`）。只拆 `return`/`yield` 之前的前缀；含 `global`/`nonlocal`、导入、嵌套定义、`del`、裸 `break/continue`、自省调用无法处理时跳过。中度最多 1 块，重度最多 3 块 + 循环体。 |
-| `call-indirect` | 调用间接化：把模块级函数的**调用与引用**（装饰器、回调、作为值传递）改写为"随机整数键 → 名字表 → `globals()` 取函数"的 getter 调用。只处理模块级函数；参数、局部变量、推导式目标等遮蔽同名函数时自动跳过；模块顶部先捕获 `globals()`，保持运行期重绑定语义。 |
-| `opaque-predicates` | 在 `if`/`while`/`for` 条件中插入不透明谓词（22 种常量 + 8 种参数化，共 30 种基础模式；约 25% 概率做两层组合），使静态分析无法确定分支走向 |
-| `dead-code` | 注入永远不会执行的死代码块（由不透明永假谓词保护），包含 12 种伪造代码模式（赋值、循环、异常处理、条件分支等） |
+| `call-indirect` | 调用间接化：把模块级函数的**调用与引用**（装饰器、回调、作为值传递）改写为"随机整数键 → 名字表 → `globals()` 取函数"的 getter 调用。名字表中每个名字**反转后再按键值循环移位存放**，getter 运行期逆旋+反转还原（两字节级变换）。只处理模块级函数；参数、局部变量、推导式目标等遮蔽同名函数时自动跳过；模块顶部先捕获 `globals()`，保持运行期重绑定语义。 |
+| `opaque-predicates` | 在 `if`/`while`/`for` 条件中插入不透明谓词（30 种常量 + 8 种参数化，共 38 种基础模式；约 25% 概率做两层组合），使静态分析无法确定分支走向。真实分支优先使用**运行时派生**谓词（依赖模块级隐藏锚对象的 `id()`/`hash()`，静态常量折叠器无法求值）；常量级谓词保留给死代码与诱饵块使用 |
+| `dead-code` | 注入永远不会执行的死代码块（由不透明永假谓词保护），包含 17 种伪造代码模式（赋值、循环、异常处理、条件分支、伪类定义、伪嵌套函数、伪异步函数、伪 with 上下文、伪 try-finally 链等） |
+| `cfg-state-encode` | CFG 状态表编码：状态号不再以字面量出现在比较/跳转中，而是存入每函数一张随机状态表（元组），且表内条目再与每函数随机密钥**异或加密**，派发与跳转全部经「表下标取值 → 运行期异或解码」完成。开启后 `match` 派发自动切换为二叉判定树派发；未开表编码的状态机则按概率启用 mask-map 域镜像作为替代加密路径。状态表常量与密钥还会被字面量收尾扫描再做一次数字混淆。中度/重度默认开启 |
+| `exc-flow` | 异常驱动跳转：把部分状态跳转改写为「抛出模块级隐藏异常类 → 外层 `try/except` 捕获并恢复状态」的异常边，干扰 CFG 恢复工具对控制流的重建；异常边的触发概率按函数在 0.25–0.45 间随机扰动，避免统一的转换率指纹。跳过含 `yield`/`yield from` 的生成器函数。**所有档位默认关闭**，需 `-O=+exc-flow` 手动开启；会带来少量运行时开销，且与依赖精确 traceback 的代码混用时需注意 |
 
 ### 代码注入与结构变换
 
 | 选项 | 说明 |
 |------|------|
-| `junk-code` | 在函数体中插入垃圾代码块，支持 **20 种模式**：死赋值、空循环、假条件、try-except、lambda 死代码、上下文管理器、断言、字典操作、集合操作、字符串拼接、数学链、元组解包、列表切片、while-false、with-pass、推导式、三元表达式、增强赋值、星号解包等 |
+| `junk-code` | 在函数体中插入垃圾代码块，支持 **30 种模式**，每个生成器含 2-4 个随机变体：死赋值（多目标/运算链）、循环（小循环体/嵌套）、假条件（elif 链/嵌套）、try-except（双处理器/else+finally）、lambda（默认值/条件体）、上下文管理器（devnull/nullcontext/双项）、断言、字典（嵌套/get）、集合（并差/子集）、字符串解码、数学链（位移往返/int(str)）、元组解包（嵌套/交换）、列表切片（步长/切片赋值）、while-false、with-pass、推导式（集合/字典/生成器+恒假过滤）、三元（链式）、增强赋值（位运算）、星号解包（首/尾）、内建类型元组下标（负下标）、match 死分支（字面量/guard）、f-string（格式说明符/!r）、海象表达式、注解赋值、局部伪类、链式比较、位运算链、bytes 运算、del 死变量 |
 | `import-hide` | 将 `import X` / `from X import Y` 转换为 `__import__()` 动态调用，隐藏模块依赖关系。仅转换单名称的绝对 `from X import Y`；多名称、`import *` 与相对导入保持原样。保留 `__future__` 导入不变 |
-| `dynamic-attrs` | 将属性访问 `obj.attr` 随机转换为 `getattr(obj, <encoded_name>)` 动态调用，属性名字符串经过编码处理 |
+| `dynamic-attrs` | 将属性访问 `obj.attr` 随机转换为 `getattr(obj, <encoded_name>)` 或 `operator.attrgetter(<encoded_name>)(obj)` 两种等价动态调用，属性名字符串经过编码处理 |
+
+### 常量池与表达式强化
+
+| 选项 | 说明 |
+|------|------|
+| `string-pool` | 字符串常量池：在管线末端把整棵树剩余的 str/bytes 常量（含字符串编码器产生的密文载荷、密钥 hex、CFG/间接化/诱饵块注入的字面量）集中收进模块顶部的加密常量表，使用点只剩解码调用，按索引**惰性解码并缓存**。每个条目在进入密钥流 XOR 前随机叠加一次**字节级二次变换**（恒等 / 反转 / 滚动加法 / 位置异或 / 字节位循环旋转 / 奇偶交错，共 6 种，解码端自动求逆），使不同条目的密文结构彼此不同，瓦解统一的密文签名。解码函数本身写成内联状态机（状态号经随机仿射映射编码），且不含任何字符串字面量，避免自我循环依赖 |
+| `key-split` | 密钥拆分（配合 `string-pool`）：每个池条目的解密密钥由「条目种子 XOR 池掩码 XOR 掩码旋转分量」在运行期拼装——条目种子以大整数 lambda-XOR 形式存放，池掩码拆成两个独立混淆的整数分别存放，并额外混入按种子低 3 位**旋转（rotl32）的掩码分量**，把种子-密钥关系非线性化。文件中任何单一位置都不持有完整密钥材料 |
+| `pool-chain` | 池记忆链（配合 `string-pool`）：条目 i 的密钥流混入**链状态** `state_i`，链状态由链首种子逐步摘要演化——每解码一条，就用该条目的**明文**更新链状态，因此单个条目无法独立解密，必须按索引顺序完整解码全部前序条目（运行期自动按序回填，乱序使用不受影响）。链首种子不以整数字面量出现，而由模块加载期的字节折叠推导式（三种随机形态）计算得出，静态提取必须先模拟该推导。配合 `key-split` 后，文件中不存在任何可直接读取的密钥材料，批量提取密文需完整模拟整条链的执行 |
+| `literal-sweep` | 字面量收尾扫描：对最终 AST 里残留的裸整数常量（CFG 状态号、状态表、间接化键值、诱饵常量等）再执行一次数字混淆，与 `string-pool` 配合保证管线末端不再产出"裸"字面量。中度/重度默认开启 |
+| `mba` | MBA（混合布尔-算术）表达式混淆：把 `+ - ^ | &` 运算改写为恒等的位运算组合（如 `a + b → (a ^ b) + 2*(a & b)`、`a + b → (a ^ b) + ((a & b) << 1)`、`a + b → ~(-a - b)`、`a - b → ~(b + ~a)`、`a ^ b → (a | b) ^ (a & b)`、`a | b → (a ^ (a & b)) | b`、`a & b → (a | b) & ~(a ^ b)`、德摩根恒等等），共 **28 条恒等式**随机选择；另对可证明为整型的一元 `-x`/`~x` 各按三种形态做恒等改写（`~x+1` / `(x ^ -1) + 1` / `~(x-1)` 与 `-x-1` / `x ^ -1` / `-(x+1)`）。对 Python 任意整数（含负数）语义等价。按 `mba-depth` 控制嵌套深度（中度 1 层，重度随机 1–3 层）。只改写可证明为整型的表达式，避免触碰 float 语义。需要求解器级别的自动化工具才能化简 |
 
 ### 表达式变换
 
 | 选项 | 说明 |
 |------|------|
-| `expr-wrap` | 对变量引用表达式进行包裹，如 `[x][0]`、`(x,)[0]`、`[[x]][0][0]`、`(lambda _: _)(x)` |
+| `expr-wrap` | 对变量引用表达式进行包裹，随机选用四种逐值等价形式：列表下标 `[x][0]`、元组下标 `(x,)[0]`、双层列表下标 `[[x]][0][0]`、立即调用的 lambda `(lambda _w: _w)(x)`；set/dict 与二元运算路径另用字典取值 `{"w": x}["w"]` 和短路合取 `True and (x)` 两种包裹（`_wrap_once`）。全部保持求值次数与真值不变 |
 | `binop-wrap` | 将二元运算包在单元素元组索引中，保持原运算只求值一次 |
 | `conditional-wrap` | 反转条件判断并交换两个分支，保持短路与单分支求值；同时按 50% 概率对 `if`/`while` 的布尔条件做德摩根重写（如 `a and b` → `not (not a or not b)`），保持短路与 `__bool__` 调用次数 |
-| `fstring-obfuscate` | 将简单字段转换为独立的 `.format()` 调用，按原顺序求值并连接，保留带转换或格式说明符的字段 |
+| `fstring-obfuscate` | 将简单字段转换为独立的 `.format()` 调用，按原顺序求值并连接；带转换的字段等价改写为 `"{0}".format(repr(x))`（r/s/a 三种转换），带常量格式说明符的字段等价前移为 `"{0:.2f}".format(x)`，仅动态说明符保留原样 |
 
 ### 其他
 
@@ -228,15 +264,22 @@ python pyobfuscator.py input.py -l heavy -O "-import-hide,+homoglyph-names"
 ## 功能特性总览
 
 - **三档强度预设**：轻量 / 中度 / 重度，一键切换，也支持通过 `-O` 精细调控每个选项
-- **25 个混淆选项**：每项可独立开关，`+` 开启 / `-` 关闭 / 无前缀取反
-- **11 个字符串编码器**：XOR+Base64、zlib+Base64、hex+XOR、分段编码、反转、乱序、多层、ROT13+Base64、哈希校验、zlib+XOR、纯 hex；全部基于 SHAKE-256 密钥流 XOR；预设按档位启用 1/6/10 个（`hex-encode` 未启用）
-- **10 种整数混淆方法**：XOR、位移、加减、乘除、列表长度、位运算组合、拆分、嵌套 lambda、range 长度、幂运算
-- **4 种有效浮点混淆方法**：hex 精确表示、struct 二进制打包、整数除法、数学变换（「乘除」分支复用 struct 打包）
-- **30 种不透明谓词基础模式**：22 种常量 + 8 种参数化（真/假各半），可两层组合，用于条件注入和死代码保护
-- **20 种垃圾代码模式**：涵盖赋值、循环、条件、异常、lambda、推导式等多种代码结构
-- **12 种死代码伪造模式**：在不透明永假谓词保护下注入逼真的伪代码块
-- **控制流扁平化**：旧版顺序函数体降级；与通用 CFG 同开时自动让位，避免双重降级
-- **通用 CFG 状态机**：把 `if`/`while`/`for`/`async for` 及 `else`/`break`/`continue`/`return` 降级为随机状态机，支持 `yield`/`yield from`；`try`/`with`/`match` 原子保留，循环内带 `break/continue` 时该循环整体保留；中度/重度默认开启，重度加入诱饵块、二叉派发、不透明守卫与更大块数
+- **32 个混淆选项**：每项可独立开关，`+` 开启 / `-` 关闭 / 无前缀取反
+- **加密常量池**：管线末端把全部 str/bytes 常量集中入池，按索引惰性解码并缓存；每条目随机叠加一次字节级二次变换（恒等/反转/滚动加法/位置异或/字节位旋转/奇偶交错）；解码函数自身是仿射编码状态机
+- **密钥拆分体系**：池条目密钥 = 条目种子 XOR 池掩码 XOR 掩码旋转分量（rotl32，按种子低 3 位），掩码再拆两片分别混淆存放，文件中不存在任何完整密钥；19 个字符串编码器的密钥/载荷同样被池保护
+- **池记忆链**：条目密钥流混入由前序全部条目**明文**逐步摘要演化的链状态，单条目不可独立解密；链首种子由加载期字节折叠推导式计算（三种随机形态），不以整数字面量出现——静态提取必须完整模拟整条链的执行
+- **MBA 表达式混淆**：28 条混合布尔-算术恒等式随机改写整型运算（含取反嵌套类新形态），另含一元 `-x`/`~x` 各三种形态的恒等改写，抗模式匹配与常量折叠
+- **CFG 状态表编码**：状态机派发经每函数随机状态表下标访问，表条目与每函数密钥异或加密、运行期解码，状态号不再裸露；守卫含平方/或等实值不变式变体
+- **运行时派生谓词**：真实分支的不透明谓词依赖运行期对象身份，静态折叠器无法求值
+- **异常驱动跳转（可选）**：部分控制流边经隐藏异常类中转，默认关闭
+- **19 个字符串编码器**：XOR+Base64、zlib+Base64、hex+XOR、分段编码、反转、乱序、多层、ROT13+Base64、哈希校验、zlib+XOR、**字节位旋转**（每字节循环左移 1-7 位）、**奇偶交错**（密文按偶位/奇位字节重排）、**相邻交换**（对合变换，尾字节保持）、**模加偏移**（字节级加法密码）、**分块反转**（块内反转对合变换）、**半字节互换**（每字节高低 4 位对合）、**逐字节取反**（255-b 对合）、**前缀异或链**（密文逐位依赖前一位，阻断逐字节独立解密）、纯 hex；密钥流由**随机哈希方案**生成（SHAKE-256/SHAKE-128/blake2b/MD5 链/SHA-256 链 × 4 字节盐 × 可选滚动掩码，逐条加密随机选择），消除"单一哈希调用"的可匹配签名；预设按档位启用 1/7/18 个（`hex-encode` 未启用）；可链式方法 13 种供多轮编码叠加
+- **14 种整数混淆方法**：XOR、位移、加减、乘除、列表长度、位运算组合、拆分、嵌套 lambda、range 长度、幂运算、**乘加取整恒等**（`(x*k+c)//k`）、**或-减恒等**（`(x|k)-(k&~x)`）、**掩码分解恒等**（`(x&m)+(x&~m)`）、**模分解恒等**（`(x//k)*k+(x%k)`）；中/重档叠加**复合深度**——混淆树内的整数字面量再递归混淆一层
+- **5 种有效浮点混淆方法**：hex 精确表示、struct 二进制打包、整数除法、数学变换、double 位模式拆分（32 位高低位分别整数混淆后重组）；「乘除」分支复用 struct 打包
+- **38 种不透明谓词基础模式**：30 种常量 + 8 种参数化（真/假各半），可两层组合，用于条件注入和死代码保护
+- **30 种垃圾代码模式**：每个生成器含 2-4 个随机变体，涵盖赋值、循环、条件、异常、lambda、推导式、match、f-string、海象、局部类、bytes 等多种代码结构
+- **17 种死代码伪造模式**：在不透明永假谓词保护下注入逼真的伪代码块（含伪类、伪嵌套/异步函数、伪 with 上下文、伪 try-finally 链）
+- **控制流扁平化**：旧版顺序函数体降级，派发器随机三选一（if 链 / `match` / 二叉判定树），循环守卫共享 11 种恒真不变式；与通用 CFG 同开时自动让位，避免双重降级
+- **通用 CFG 状态机**：把 `if`/`while`/`for`/`async for` 及 `else`/`break`/`continue`/`return` 降级为随机状态机，支持 `yield`/`yield from`；`try`/`with`/`match` 原子保留，循环内带 `break/continue` 时该循环整体保留。派发含 if 链 / `match` / 二叉判定树 / 分桶四形式；非表模式按概率启用 mask-map 状态域镜像；简单语句按概率合并成块；守卫 11 变体（另含按概率启用的按位自反恒等）；中度/重度默认开启，重度加入多样化诱饵块与更大块数
 - **函数拆分**：把函数体前段外提为嵌套辅助函数，支持参数化（先读后写/条件写）与重度循环体外提，块级数据流校验不通过即局部跳过
 - **调用间接化**：模块级函数的调用与引用都改为经随机键与 `globals()` 名字表的间接调用，作用域遮蔽时跳过
 - **布尔条件重写**：`conditional-wrap` 开启时对 `if`/`while` 条件做德摩根重写，并在统计中报告「布尔条件重写」次数
@@ -252,33 +295,55 @@ python pyobfuscator.py input.py -l heavy -O "-import-hide,+homoglyph-names"
 
 ## 输出示例
 
+以下为仓库内 `example.py` 在固定种子下的实际输出（命令 `python pyobfuscator.py example.py --seed 42`；数字随解释器版本与种子变化）：
+
 ```
 混淆完成!
   输入文件:    example.py
   输出文件:    example_obfuscated.py
   混淆档位:    中度 (standard)
-  原始大小:    744.0 B (38 行)
-  混淆后大小:  5.0 KB (32 行)
-  膨胀率:      +586.0%
-  耗时:        19 ms
+  原始大小:    1.7 KB (79 行)
+  混淆后大小:  46.5 KB (275 行)
+  膨胀率:      +2660.1%
+  耗时:        128 ms
   -----------------------------
-  变量重命名: 35
-  函数重命名: 3
+  变量重命名: 84
+  函数重命名: 5
   类名重命名: 1
-  字符串编码: 8
-  多轮字符串编码: 6
-  数字混淆: 7
-  浮点数混淆: 4
-  容器混淆: 1
+  字符串编码: 12
+  多轮字符串编码: 9
+  数字混淆: 13
+  浮点数混淆: 3
+  容器混淆: 3
   字节串混淆: 1
-  布尔值混淆: 2
-  表达式包裹: 4
+  布尔值混淆: 1
+  CFG 状态机函数: 5
+  CFG 基本块: 44
+  间接调用: 4
+  间接目标: 4
+  间接引用: 4
+  表达式包裹: 10
+  二元运算包裹: 1
+  条件表达式重排: 1
   布尔条件重写: 1
   f-string混淆: 1
-  函数拆分: 2
-  间接调用: 5
-  间接引用: 3
+  常量池字符串: 153
+  池条目二次变换: 140
+  字面量收尾整数: 319
+  复合整数混淆: 10
+  CFG状态表: 5
+  跳过(cfg.skipped.too-small): 1
   -----------------------------
+```
+
+---
+
+## 开发与测试
+
+仓库自带基于标准库 `unittest` 的回归与一致性测试（容器/浮点的等价性回归、选项集合与 CLI/GUI/README 的一致性、3.11 语法校验），无需第三方依赖：
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ---
@@ -289,10 +354,11 @@ python pyobfuscator.py input.py -l heavy -O "-import-hide,+homoglyph-names"
 2. `homoglyph-names`（同形字命名）可能导致在某些编辑器或终端中显示异常，所有预设中默认关闭
 3. `dynamic-attrs`（动态属性）会增加运行时开销，所有预设中默认关闭
 4. 通用 CFG 会按函数局部回退：含 `locals()`/`vars()`/`eval()`/`exec()`/`super()`、`__class__`、块数超限或语句过少时保持原样；循环体里的 `try`/`with`/`match` 含 `break`/`continue` 时只把该循环保留为原子块，其余代码继续降级。旧版控制流扁平化会跳过递归函数。同一版本、相同设置和种子可重现结果。
-5. 函数拆分与调用间接化会改变 traceback、`__qualname__` 与调用栈形态；被混淆代码若依赖运行期自省（`locals()`、`inspect`、`globals()` 时序）可能表现不同，建议这类代码关闭对应选项。间接化只保证"调用时按模块全局名解析"的语义，模块级调用未定义函数时异常类型可能由 `NameError` 变为 `KeyError`。函数拆分的参数只取"调用点必然已绑定"的局部名，不会提前触发未绑定错误；重度循环体外提会让每次迭代多一次函数调用开销。
-6. 混淆器会自动保留 Python 关键字、内建函数名、魔术方法（`__xxx__`）以及常见标准库属性名
-7. 输入文件必须是合法的 Python 源代码
-8. 本工具做的是源码级混淆，不包含反调试、外部密钥或机器绑定；面对有决心的逆向分析，建议再配合许可证校验、服务端逻辑等手段。
+5. 变量/函数/类重命名与函数拆分、调用间接化都会改变运行期名称与调用栈形态：`__name__`、`__qualname__`、`type(x).__name__` 以及 `functools.wraps` 复制的名称都会变成混淆后的名字，基于字符串的属性查询（如 `getattr(obj, "旧名")`、`hasattr(...)`）也可能失效；函数拆分与调用间接化还会改变 traceback 与 `__qualname__`。被混淆代码若依赖运行期自省（`locals()`、`inspect`、`globals()` 时序）可能表现不同，建议这类代码关闭对应选项。间接化只保证"调用时按模块全局名解析"的语义，模块级调用未定义函数时异常类型可能由 `NameError` 变为 `KeyError`。函数拆分的参数只取"调用点必然已绑定"的局部名，不会提前触发未绑定错误；重度循环体外提会让每次迭代多一次函数调用开销。
+6. 常量池与收尾扫描在管线末端运行，会让字符串首次访问多一次解码开销（此后走缓存），并显著增大体积；`exc-flow` 的异常边有少量运行时开销，且会让部分跳转在 traceback 中表现为异常路径，默认关闭。
+7. 混淆器会自动保留 Python 关键字、内建函数名、魔术方法（`__xxx__`）以及常见标准库属性名
+8. 输入文件必须是合法的 Python 源代码
+9. 本工具做的是源码级混淆，不包含反调试、外部密钥或机器绑定；面对有决心的逆向分析，建议再配合许可证校验、服务端逻辑等手段。
 
 ---
 

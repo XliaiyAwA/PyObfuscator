@@ -40,3 +40,9 @@ venv/
 *.jks
 credentials.json
 service-account.json
+
+
+
+
+
+text=auto eol=lf

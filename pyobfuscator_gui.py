@@ -23,12 +23,14 @@ OPTIONS = {
     "string-encode": "字符串编码", "string-multi-round": "多轮字符串编码", "bytes-obfuscate": "字节串混淆",
     "number-obfuscate": "整数混淆", "float-obfuscate": "浮点数混淆", "container-obfuscate": "容器混淆",
     "junk-code": "垃圾代码", "dead-code": "死代码注入", "opaque-predicates": "不透明谓词",
-    "control-flatten": "控制流扁平化", "cfg-flatten": "简单CFG扁平化",
+    "control-flatten": "旧版控制流扁平化", "cfg-flatten": "通用CFG状态机",
     "function-split": "函数拆分", "call-indirect": "调用间接化",
     "import-hide": "导入隐藏", "homoglyph-names": "同形字命名",
     "bool-obscure": "布尔值混淆", "expr-wrap": "表达式包裹", "binop-wrap": "二元运算包裹",
     "conditional-wrap": "条件表达式重排",
     "dynamic-attrs": "动态属性", "scramble-annotations": "类型注解剥离", "fstring-obfuscate": "f-string 混淆",
+    "string-pool": "字符串常量池", "key-split": "密钥拆分", "literal-sweep": "字面量收尾扫描",
+    "pool-chain": "池记忆链", "mba": "MBA 表达式混淆", "cfg-state-encode": "状态号编码", "exc-flow": "异常驱动跳转",
 }
 
 
@@ -79,8 +81,8 @@ class ObfuscatorWindow:
         self.result_detail = tk.StringVar(root)
 
         root.title("PyObfuscator · Python 3.11")
-        root.geometry("910x690")
-        root.minsize(720, 660)
+        root.geometry("910x780")
+        root.minsize(720, 740)
         root.configure(background="#eef2f7")
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.configure_styles()

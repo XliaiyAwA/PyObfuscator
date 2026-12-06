@@ -12,10 +12,11 @@ import random
 import struct
 import sys
 import tempfile
+import textwrap
 import time
 import tokenize
 import zlib
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser, HelpFormatter, Namespace
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -73,7 +74,7 @@ def _make_opaque_true_base(rng: random.Random, param: str | None = None) -> str:
             f"(({param},) is not None)",
         ]
         return templates[rng.randrange(len(templates))]
-    choice = rng.randint(0, 21)
+    choice = rng.randint(0, 29)
     if choice == 0:
         a, b = rng.randint(100, 1000), rng.randint(10, 100)
         return f"({a} * {b} // {b} == {a})"
@@ -134,6 +135,32 @@ def _make_opaque_true_base(rng: random.Random, param: str | None = None) -> str:
     elif choice == 20:
         a = rng.randint(1, 100)
         return f"int(not not {a}) * int(not not {a}) > 0"
+    elif choice == 22:
+        a = rng.randint(1, 100)
+        return f"({a} & {a}) == {a}"
+    elif choice == 23:
+        a = rng.randint(1, 100)
+        return f"({a} ^ 0) == {a}"
+    elif choice == 24:
+        a = rng.randint(2, 100)
+        return f"pow({a}, 1, {a}) == 0"
+    elif choice == 25:
+        a = rng.randint(2, 100)
+        return f"divmod({a}, {a})[0] == 1"
+    elif choice == 26:
+        a = rng.randint(1, 100)
+        b = a + rng.randint(1, 100)
+        return f"(set([{a}]) <= set([{a}, {b}]))"
+    elif choice == 27:
+        ch = rng.choice("abcxyz")
+        n = rng.randint(2, 12)
+        return f"('{ch}' * {n}).count('{ch}') == {n}"
+    elif choice == 28:
+        a = rng.randint(1, 100)
+        return f"(min([{a}]) <= max([{a}]))"
+    elif choice == 29:
+        a, b = rng.randint(1, 100), rng.randint(2, 50)
+        return f"({a} * {b} % {b} == 0)"
     else:
         a = rng.randint(10, 100)
         b = rng.randint(10, 100)
@@ -160,7 +187,7 @@ def _make_opaque_false_base(rng: random.Random, param: str | None = None) -> str
             f"(({param},) is None)",
         ]
         return templates[rng.randrange(len(templates))]
-    choice = rng.randint(0, 21)
+    choice = rng.randint(0, 29)
     if choice == 0:
         a = rng.randint(10, 1000)
         return f"({a} == {a + rng.randint(1, 100)})"
@@ -207,6 +234,31 @@ def _make_opaque_false_base(rng: random.Random, param: str | None = None) -> str
         return f"'hello'.startswith('x')"
     elif choice == 20:
         return f"isinstance(int, float)"
+    elif choice == 22:
+        a = rng.randint(1, 100)
+        return f"({a} & ({a} - 1)) == {a}"
+    elif choice == 23:
+        a = rng.randint(1, 100)
+        return f"({a} | ~{a}) == {a}"
+    elif choice == 24:
+        a = rng.randint(1, 100)
+        return f"({a} * {a}) < 0"
+    elif choice == 25:
+        a = rng.randint(2, 100)
+        b = rng.randint(1, a - 1)
+        return f"divmod({a}, {b})[1] == {b}"
+    elif choice == 26:
+        a = rng.randint(1, 100)
+        return f"({a} in [])"
+    elif choice == 27:
+        a = rng.randint(2, 100)
+        return f"({a} // {rng.randint(2, 50)} > {a})"
+    elif choice == 28:
+        a = rng.randint(1, 100)
+        return f"(max([{a}]) < min([{a}]))"
+    elif choice == 29:
+        a = rng.randint(1, 100)
+        return f"({a} > {a} * 2 + 1)"
     else:
         a = rng.randint(10, 100)
         return f"({a} // {rng.randint(a+1, a*10)}) > 0"
@@ -216,6 +268,77 @@ def _make_opaque_false(rng: random.Random, param: str | None = None) -> str:
     text = _make_opaque_false_base(rng, param)
     if rng.random() < 0.25:
         text = f"(({text}) or ({_make_opaque_false_base(rng, param)}))"
+    return text
+
+
+class _DeepNumberTransformer(ast.NodeTransformer):
+    """把混淆树内残留的小整数字面量再随机混淆一层（值等价替换）。"""
+
+    def __init__(self, owner: "Obfuscator", depth: int, rng: random.Random) -> None:
+        self.owner = owner
+        self.depth = depth
+        self.rng = rng
+        self.count = 0
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        value = node.value
+        if (isinstance(value, int) and not isinstance(value, bool) and value > 0
+                and value.bit_length() <= 64 and self.rng.random() < 0.7):
+            try:
+                self.count += 1
+                return self.owner._obfuscate_int_deep(value, self.depth - 1)
+            except Exception:
+                self.count -= 1
+                return node
+        return node
+
+
+def _make_runtime_true(rng: random.Random, anchor: str) -> str:
+    """运行时派生的恒真谓词。
+
+    依赖运行期对象身份/哈希（模块级隐藏锚对象的 id()/hash()），
+    静态常量折叠器无法对其求值；真值由数学/对象语义保证。
+    """
+    templates = [
+        f"(id({anchor}) == id({anchor}))",
+        f"((id({anchor}) ^ id({anchor})) == 0)",
+        f"(hash({anchor}) == hash({anchor}))",
+        f"({anchor}.__class__ is {anchor}.__class__)",
+        f"(isinstance({anchor}, object) and not isinstance({anchor}, type))",
+        f"(type({anchor}) is not type and isinstance({anchor}, object))",
+        f"(len(({anchor}, {anchor})) == 2)",
+        f"({anchor} is not None and {anchor} is not True)",
+        f"({anchor}.__class__.__name__ != \"\")",
+        f"(isinstance({anchor}, {anchor}.__class__))",
+        f"({anchor} != Ellipsis)",
+        f"(getattr({anchor}, '__class__') is not None)",
+    ]
+    text = templates[rng.randrange(len(templates))]
+    if rng.random() < 0.25:
+        text = f"(({text}) and ({templates[rng.randrange(len(templates))]}))"
+    return text
+
+
+def _make_runtime_false(rng: random.Random, anchor: str) -> str:
+    """运行时派生的恒假谓词，与 _make_runtime_true 配对。"""
+    templates = [
+        f"(id({anchor}) != id({anchor}))",
+        f"((id({anchor}) ^ id({anchor})) != 0)",
+        f"(hash({anchor}) != hash({anchor}))",
+        f"({anchor}.__class__ is not {anchor}.__class__)",
+        f"(isinstance({anchor}, str) or isinstance({anchor}, int)"
+        f" or isinstance({anchor}, bytes) or isinstance({anchor}, type))",
+        f"(len(({anchor},)) == 0)",
+        f"({anchor} is None)",
+        f"(not {anchor})",
+        f"({anchor}.__class__.__name__ == \"\")",
+        f"(getattr({anchor}, '__class__') is None)",
+        f"({anchor} == Ellipsis)",
+        f"({anchor} is {anchor}.__class__)",
+    ]
+    text = templates[rng.randrange(len(templates))]
+    if rng.random() < 0.25:
+        text = f"(({text}) or ({templates[rng.randrange(len(templates))]}))"
     return text
 
 
@@ -260,6 +383,14 @@ LEVEL_PRESETS: dict[str, dict] = {
         "strip-docstrings": True,
         "string-methods": ["xor-base64"],
         "conditional-wrap": False,
+        "string-pool": False,
+        "key-split": False,
+        "pool-chain": False,
+        "literal-sweep": False,
+        "mba": False,
+        "mba-depth": 1,
+        "cfg-state-encode": False,
+        "exc-flow": False,
         "label": "轻量",
     },
     "standard": {
@@ -296,8 +427,16 @@ LEVEL_PRESETS: dict[str, dict] = {
         "scramble-annotations": False,
         "fstring-obfuscate": True,
         "strip-docstrings": True,
-        "string-methods": ["xor-base64", "zlib-base64", "hex-xor", "split-encode", "reverse", "multi-layer"],
+        "string-methods": ["xor-base64", "zlib-base64", "hex-xor", "split-encode", "reverse", "multi-layer", "bit-rot"],
         "conditional-wrap": True,
+        "string-pool": True,
+        "key-split": True,
+        "pool-chain": True,
+        "literal-sweep": True,
+        "mba": True,
+        "mba-depth": 1,
+        "cfg-state-encode": True,
+        "exc-flow": False,
         "label": "中度",
     },
     "heavy": {
@@ -337,9 +476,19 @@ LEVEL_PRESETS: dict[str, dict] = {
         "string-methods": [
             "xor-base64", "zlib-base64", "hex-xor",
             "split-encode", "reverse", "shuffle", "multi-layer",
-            "rot13-base64", "hash-verify", "zlib-xor",
+            "rot13-base64", "hash-verify", "zlib-xor", "bit-rot", "interleave",
+            "pair-swap", "add-cipher", "block-reverse",
+            "nibble-swap", "byte-not", "xor-rolling",
         ],
         "conditional-wrap": True,
+        "string-pool": True,
+        "key-split": True,
+        "pool-chain": True,
+        "literal-sweep": True,
+        "mba": True,
+        "mba-depth": 3,
+        "cfg-state-encode": True,
+        "exc-flow": False,
         "label": "重度",
     },
 }
@@ -470,6 +619,15 @@ class Obfuscator(ast.NodeTransformer):
         *,
         randomized_flatten: bool = False,
         conditional_wrap: bool = False,
+        string_pool: bool = False,
+        key_split: bool = False,
+        pool_chain: bool = False,
+        literal_sweep: bool = False,
+        mba: bool = False,
+        mba_depth: int = 1,
+        cfg_state_encode: bool = False,
+        exc_flow: bool = False,
+        deep_numbers: bool = False,
     ) -> None:
         self.var_rename = var_rename
         self.func_rename = func_rename
@@ -507,6 +665,17 @@ class Obfuscator(ast.NodeTransformer):
         self.fstring_obfuscate = fstring_obfuscate
         self.strip_docstrings = strip_docstrings
         self.string_methods = string_methods or ["xor-base64"]
+        self.string_pool = string_pool
+        self.key_split = key_split
+        self.pool_chain = pool_chain
+        self.literal_sweep = literal_sweep
+        self.mba = mba
+        self.mba_depth = max(1, int(mba_depth))
+        self.cfg_state_encode = cfg_state_encode
+        self.exc_flow = exc_flow
+        self.deep_numbers = bool(deep_numbers)
+        self._opaque_anchor: str | None = None
+        self._stream_schemes: dict[str, tuple[str, str, bool]] = {}
 
         self._rng = random.Random(seed) if seed is not None else random.Random()
         self.seed = seed
@@ -586,6 +755,11 @@ class Obfuscator(ast.NodeTransformer):
             "attrs_dynamic": 0,
             "annotations_scrambled": 0,
             "fstrings_obfuscated": 0,
+            "strings_pooled": 0,
+            "pool_transforms": 0,
+            "sweep_numbers": 0,
+            "mba_rewrites": 0,
+            "deep_numbers": 0,
         }
 
     # ---------- 保留名称 ----------
@@ -675,6 +849,7 @@ class Obfuscator(ast.NodeTransformer):
             CFGPass(),
             ModuleDeadCodePass(),
             ImportHidePass(),
+            ConstantPoolPass(),
         ])
         tree = pipeline.run(tree, PassContext(self))
 
@@ -948,7 +1123,16 @@ class Obfuscator(ast.NodeTransformer):
 
     def visit_Module(self, node: ast.Module) -> ast.Module:
         self._mark_docstring(node)
+        if self.opaque_predicates and self._opaque_anchor is None:
+            # 先占用名字供运行时谓词模板引用；赋值语句在遍历后插入，
+            # 避免被变量重命名改掉，导致谓词引用落空。
+            self._opaque_anchor = self._generate_name("o")
         self.generic_visit(node)
+        if self.opaque_predicates and self._opaque_anchor is not None:
+            node.body.insert(self._module_preamble_end(node.body), ast.Assign(
+                targets=[ast.Name(id=self._opaque_anchor, ctx=ast.Store())],
+                value=ast.Call(func=ast.Name(id="object", ctx=ast.Load()), args=[], keywords=[]),
+            ))
         return node
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
@@ -1198,7 +1382,10 @@ class Obfuscator(ast.NodeTransformer):
             if renamed:
                 self.stats["vars_renamed"] += 1
                 if self.expr_wrap and isinstance(node.ctx, ast.Load) and not self._is_reserved(node.id):
-                    if not self._is_call_target() and not self._in_annotation() and not self._in_fstring():
+                    # match 类模式（如 case MyClass():）的位置必须是名称/属性，
+                    # 不能被包裹成下标或调用表达式
+                    if (not self._is_call_target() and not self._in_annotation()
+                            and not self._in_fstring() and not self._in_match_pattern()):
                         if self._rng.random() < 0.25:
                             self.stats["exprs_wrapped"] += 1
                             wrap_type = self._rng.randint(0, 3)
@@ -1306,12 +1493,26 @@ class Obfuscator(ast.NodeTransformer):
                             encoded_name = ast.Constant(value=attr_name)
                         self.stats["attrs_dynamic"] += 1
                         self._processed_attrs.add(id(node))
-                        new_node = ast.Call(
-                            func=ast.Name(id="getattr", ctx=ast.Load()),
-                            args=[node.value, encoded_name],
-                            keywords=[],
+                        if self._rng.random() < 0.5:
+                            return ast.Call(
+                                func=ast.Name(id="getattr", ctx=ast.Load()),
+                                args=[node.value, encoded_name],
+                                keywords=[],
+                            )
+                        # operator.attrgetter("attr")(obj) 与 getattr(obj, "attr") 等价
+                        return ast.Call(
+                            func=ast.Call(
+                                func=ast.Attribute(
+                                    value=ast.Call(
+                                        func=ast.Name(id="__import__", ctx=ast.Load()),
+                                        args=[ast.Constant(value="operator")], keywords=[],
+                                    ),
+                                    attr="attrgetter", ctx=ast.Load(),
+                                ),
+                                args=[encoded_name], keywords=[],
+                            ),
+                            args=[node.value], keywords=[],
                         )
-                        return new_node
         return node
 
     def visit_Call(self, node: ast.Call) -> ast.Call:
@@ -1420,6 +1621,37 @@ class Obfuscator(ast.NodeTransformer):
                     text = part.value
                     parts.append(self._choose_string_encoder(text)(text)
                                  if self.string_encode and text else part)
+                elif part.format_spec is None and part.conversion != -1:
+                    # f"{x!r}" 等价于 "{0}".format(repr(x))；s/a 同理
+                    conv_fn = {114: "repr", 115: "str", 97: "ascii"}.get(part.conversion)
+                    if conv_fn is not None:
+                        parts.append(ast.Call(
+                            func=ast.Attribute(value=ast.Constant(value="{0}"), attr="format", ctx=ast.Load()),
+                            args=[ast.Call(
+                                func=ast.Name(id=conv_fn, ctx=ast.Load()),
+                                args=[part.value], keywords=[],
+                            )], keywords=[],
+                        ))
+                        converted = True
+                    else:
+                        parts.append(ast.JoinedStr(values=[part]))
+                elif part.format_spec is not None and isinstance(part.format_spec, ast.JoinedStr):
+                    # 常量格式说明符可整体前移进占位符：f"{x:.2f}" == "{0:.2f}".format(x)
+                    spec = part.format_spec.values
+                    if len(spec) == 1 and isinstance(spec[0], ast.Constant) \
+                            and isinstance(spec[0].value, str) \
+                            and not any(ch in spec[0].value for ch in "{}:!"):
+                        conv = part.conversion
+                        conv_text = f"!{chr(conv)}" if conv != -1 else ""
+                        parts.append(ast.Call(
+                            func=ast.Attribute(
+                                value=ast.Constant(value="{0" + conv_text + ":" + spec[0].value + "}"),
+                                attr="format", ctx=ast.Load()),
+                            args=[part.value], keywords=[],
+                        ))
+                        converted = True
+                    else:
+                        parts.append(ast.JoinedStr(values=[part]))
                 elif part.conversion == -1 and part.format_spec is None:
                     # Format each field before evaluating the next field.
                     parts.append(ast.Call(
@@ -1545,64 +1777,118 @@ class Obfuscator(ast.NodeTransformer):
         self._rng.shuffle(transitions)
         if transitions[0][1] == states[0]:
             transitions[0], transitions[-1] = transitions[-1], transitions[0]
-        cases = [
-            ast.match_case(
-                pattern=ast.MatchValue(value=ast.Constant(value=state)),
-                body=[stmt, assign_state(next_state)],
-                guard=None,
-            )
+        case_bodies = [
+            (state, [stmt, assign_state(next_state)])
             for stmt, state, next_state in transitions
         ]
-        cases.append(ast.match_case(
-            pattern=ast.MatchAs(pattern=None, name=None),
-            guard=None,
-            body=[ast.Raise(
-                exc=ast.Call(func=ast.Name(id="RuntimeError", ctx=ast.Load()),
-                             args=[ast.Constant(value="Invalid control flow state")], keywords=[]),
-                cause=None,
-            )],
-        ))
-        dispatch = ast.Match(subject=ast.Name(id=state_var, ctx=ast.Load()), cases=cases)
-        loop = ast.While(test=ast.Name(id=state_var, ctx=ast.Load()), body=[dispatch], orelse=[])
+        dispatch = self._flatten_dispatch(case_bodies, state_var)
+        loop = ast.While(
+            test=_state_guard_expr(self._rng, state_var, allow_opaque=True),
+            body=dispatch,
+            orelse=[],
+        )
         self.stats["flattened_blocks"] += 1
         return [*body[:start], assign_state(states[0]), loop, *body[end:]]
+
+    def _flatten_dispatch(self, case_bodies: list[tuple[int, list[ast.stmt]]],
+                          state_var: str) -> list[ast.stmt]:
+        """旧版平坦化的派发器：随机选用 if 链 / match / 二叉判定树三种形式。"""
+        n = len(case_bodies)
+        style = self._rng.choice(("match", "tree") if n >= 4 else ("match",))
+        if style == "match":
+            match_cases = [
+                ast.match_case(
+                    pattern=ast.MatchValue(value=ast.Constant(value=state)),
+                    guard=None,
+                    body=list(case_body),
+                )
+                for state, case_body in case_bodies
+            ]
+            match_cases.append(ast.match_case(
+                pattern=ast.MatchAs(pattern=None, name=None),
+                guard=None,
+                body=[ast.Raise(
+                    exc=ast.Call(func=ast.Name(id="RuntimeError", ctx=ast.Load()),
+                                 args=[ast.Constant(value="Invalid control flow state")], keywords=[]),
+                    cause=None,
+                )],
+            ))
+            return [ast.Match(subject=ast.Name(id=state_var, ctx=ast.Load()), cases=match_cases)]
+
+        def build_tree(items) -> list[ast.stmt]:
+            ordered = sorted(items, key=lambda item: item[0])
+            def recurse(chunk) -> list[ast.stmt]:
+                if len(chunk) == 1:
+                    state, case_body = chunk[0]
+                    return [ast.If(
+                        test=ast.Compare(
+                            left=ast.Name(id=state_var, ctx=ast.Load()),
+                            ops=[ast.Eq()],
+                            comparators=[ast.Constant(value=state)],
+                        ),
+                        body=list(case_body),
+                        orelse=[ast.Raise(
+                            exc=ast.Call(func=ast.Name(id="RuntimeError", ctx=ast.Load()),
+                                         args=[ast.Constant(value="Invalid control flow state")], keywords=[]),
+                            cause=None,
+                        )],
+                    )]
+                pivot = len(chunk) // 2
+                return [ast.If(
+                    test=ast.Compare(
+                        left=ast.Name(id=state_var, ctx=ast.Load()),
+                        ops=[ast.Lt()],
+                        comparators=[ast.Constant(value=chunk[pivot][0])],
+                    ),
+                    body=recurse(chunk[:pivot]),
+                    orelse=recurse(chunk[pivot:]),
+                )]
+            return recurse(ordered)
+
+        if style == "tree":
+            return build_tree(case_bodies)
+
+        # if 链：嵌套 If 的 else 挂链
+        links = [
+            ast.If(
+                test=ast.Compare(
+                    left=ast.Name(id=state_var, ctx=ast.Load()),
+                    ops=[ast.Eq()],
+                    comparators=[ast.Constant(value=state)],
+                ),
+                body=list(case_body),
+                orelse=[],
+            )
+            for state, case_body in case_bodies
+        ]
+        for index in range(len(links) - 1, 0, -1):
+            links[index - 1].orelse = [links[index]]
+        links[-1].orelse = [ast.Raise(
+            exc=ast.Call(func=ast.Name(id="RuntimeError", ctx=ast.Load()),
+                         args=[ast.Constant(value="Invalid control flow state")], keywords=[]),
+            cause=None,
+        )]
+        return [links[0]]
 
     def _build_flatten_while(self, body: list[ast.stmt], state_var: str,
                              states: list[int]) -> ast.While:
         n = len(body)
-        order = list(range(n))
-        self._rng.shuffle(order)
-        if_cases: list[ast.stmt] = []
-        for i in order:
-            stmt = body[i]
-            next_state = states[i + 1] if i + 1 < n else 0
-            case_body = [
-                stmt,
-                ast.Assign(
-                    targets=[ast.Name(id=state_var, ctx=ast.Store())],
-                    value=ast.Constant(value=next_state),
-                ),
-            ]
-            if_cases.append(
-                ast.If(
-                    test=ast.Compare(
-                        left=ast.Name(id=state_var, ctx=ast.Load()),
-                        ops=[ast.Eq()],
-                        comparators=[ast.Constant(value=states[i])],
-                    ),
-                    body=case_body,
-                    orelse=[],
-                )
+
+        def assign_state(value: int) -> ast.Assign:
+            return ast.Assign(
+                targets=[ast.Name(id=state_var, ctx=ast.Store())],
+                value=ast.Constant(value=value),
             )
-        for i in range(len(if_cases) - 1, 0, -1):
-            if_cases[i - 1].orelse = [if_cases[i]]
+
+        case_bodies = [
+            (states[i], [body[i], assign_state(states[i + 1] if i + 1 < n else 0)])
+            for i in range(n)
+        ]
+        self._rng.shuffle(case_bodies)
+        dispatch = self._flatten_dispatch(case_bodies, state_var)
         return ast.While(
-            test=ast.Compare(
-                left=ast.Name(id=state_var, ctx=ast.Load()),
-                ops=[ast.NotEq()],
-                comparators=[ast.Constant(value=0)],
-            ),
-            body=[if_cases[0]] if if_cases else [ast.Pass()],
+            test=_state_guard_expr(self._rng, state_var, allow_opaque=True),
+            body=dispatch,
             orelse=[],
         )
 
@@ -1703,24 +1989,80 @@ class Obfuscator(ast.NodeTransformer):
         )
 
     # ==========================================================
-    # 字符串编码（11种方法 + 多轮编码）
+    # 字符串编码（19 种方法 + 多轮编码）
     # ==========================================================
 
     def _stream_cipher(self, data: bytes) -> tuple[str, str, int]:
-        """随机 16 字节密钥 + SHAKE-256 密钥流加密，返回 (密文 hex, 密钥 hex, 明文长度)。"""
+        """随机 16 字节密钥 + 随机哈希方案密钥流加密，返回 (密文 hex, 密钥 hex, 明文长度)。
+
+        密钥流生成方案（哈希类别 × 4 字节盐 × 是否滚动后掩码）逐条随机，
+        并按 key_hex 登记到 _stream_schemes，供 _stream_bytes_expr 生成
+        对称的运行期解码表达式——消除"单一 shake_256 调用"的可匹配签名。
+        """
         key = bytes(self._rng.randrange(256) for _ in range(16))
-        stream = hashlib.shake_256(key).digest(len(data))
+        salt = bytes(self._rng.randrange(256) for _ in range(4))
+        if len(data) == 0:
+            kind, masked = "shake256", False
+        elif len(data) <= 64:
+            kind = self._rng.choice(("shake256", "shake128", "blake2b", "md5chain", "sha256chain"))
+            masked = self._rng.random() < 0.5
+        else:
+            kind = self._rng.choice(("shake256", "shake128", "md5chain", "sha256chain"))
+            masked = self._rng.random() < 0.5
+        stream = self._stream_keystream(key, salt, kind, masked, len(data))
         cipher = bytes(a ^ b for a, b in zip(data, stream))
         if len(cipher) != len(data):
-            raise ObfuscationError("SHAKE-256 密钥流长度不匹配")
+            raise ObfuscationError("密钥流长度不匹配")
+        self._stream_schemes[key.hex()] = (kind, salt.hex(), masked)
         return cipher.hex(), key.hex(), len(data)
 
+    def _stream_keystream(self, key: bytes, salt: bytes, kind: str, masked: bool, n: int) -> bytes:
+        """按随机方案生成 n 字节密钥流（与 _stream_bytes_expr 的解码端对称）。"""
+        if kind == "shake256":
+            ks = hashlib.shake_256(key + salt).digest(n)
+        elif kind == "shake128":
+            ks = hashlib.shake_128(key + salt).digest(n)
+        elif kind == "blake2b":
+            # blake2b 的 digest_size 上限为 64，调用方已按长度筛选
+            ks = hashlib.blake2b(key + salt, digest_size=n).digest()
+        elif kind == "md5chain":
+            ks = b"".join(hashlib.md5(key + salt + bytes([i])).digest()
+                          for i in range((n + 15) // 16))[:n]
+        elif kind == "sha256chain":
+            ks = b"".join(hashlib.sha256(key + salt + bytes([i])).digest()
+                          for i in range((n + 31) // 32))[:n]
+        else:
+            raise ObfuscationError(f"未知密钥流方案: {kind}")
+        if masked:
+            ks = bytes(b ^ (i & 255) for i, b in enumerate(ks))
+        return ks
+
     def _stream_bytes_expr(self, payload_expr: str, key_hex: str, length: int) -> str:
-        """生成“载荷 XOR SHAKE-256 密钥流 -> bytes”的解密表达式。"""
-        return (
-            f"bytes(a ^ b for a, b in zip({payload_expr}, "
-            f"__import__('hashlib').shake_256(bytes.fromhex({key_hex!r})).digest({length})))"
-        )
+        """生成"载荷 XOR 密钥流 -> bytes"的解密表达式，方案与加密端按 key_hex 对称。"""
+        kind, salt_hex, masked = self._stream_schemes.pop(
+            key_hex, ("shake256", "00" * 4, False))
+        if kind == "shake256":
+            ks = (f"__import__('hashlib').shake_256(bytes.fromhex({key_hex!r}) "
+                  f"+ bytes.fromhex({salt_hex!r})).digest({length})")
+        elif kind == "shake128":
+            ks = (f"__import__('hashlib').shake_128(bytes.fromhex({key_hex!r}) "
+                  f"+ bytes.fromhex({salt_hex!r})).digest({length})")
+        elif kind == "blake2b":
+            ks = (f"__import__('hashlib').blake2b(bytes.fromhex({key_hex!r}) "
+                  f"+ bytes.fromhex({salt_hex!r}), digest_size={length}).digest()")
+        elif kind == "md5chain":
+            ks = (f"b''.join(__import__('hashlib').md5(bytes.fromhex({key_hex!r}) "
+                  f"+ bytes.fromhex({salt_hex!r}) + bytes([_ci])).digest() "
+                  f"for _ci in range({(length + 15) // 16}))[: {length}]")
+        elif kind == "sha256chain":
+            ks = (f"b''.join(__import__('hashlib').sha256(bytes.fromhex({key_hex!r}) "
+                  f"+ bytes.fromhex({salt_hex!r}) + bytes([_ci])).digest() "
+                  f"for _ci in range({(length + 31) // 32}))[: {length}]")
+        else:
+            raise ObfuscationError(f"未知密钥流方案: {kind}")
+        if masked:
+            ks = f"bytes(_kb ^ (_ki & 255) for _ki, _kb in enumerate({ks}))"
+        return f"bytes(a ^ b for a, b in zip({payload_expr}, {ks}))"
 
     def _encode_xor_base64(self, s: str) -> ast.expr:
         cipher_hex, key_hex, length = self._stream_cipher(s.encode("utf-8"))
@@ -1848,6 +2190,119 @@ class Obfuscator(ast.NodeTransformer):
         code = self._stream_bytes_expr(f"bytes.fromhex({cipher_hex!r})", key_hex, length) + ".decode()"
         return self._parse_expr(code)
 
+    def _encode_bit_rot(self, s: str) -> ast.expr:
+        """字节位旋转编码：每字节循环左移 r 位（r ∈ 1..7），再走密钥流 XOR + Base64。"""
+        r = self._rng.randint(1, 7)
+        raw = s.encode("utf-8")
+        rotated = bytes(((b << r) & 255) | (b >> (8 - r)) for b in raw)
+        cipher_hex, key_hex, length = self._stream_cipher(rotated)
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        # 循环右移 r 位还原
+        code = (
+            f"bytes([((_b >> {r}) | ((_b << {8 - r}) & 255)) & 255 for _b in {decoded}]).decode()"
+        )
+        return self._parse_expr(code)
+
+    def _encode_interleave(self, s: str) -> ast.expr:
+        """奇偶交错编码：密文 = 原文偶位字节串 + 奇位字节串，再走密钥流 XOR + Base64。"""
+        raw = s.encode("utf-8")
+        even = raw[0::2]
+        odd = raw[1::2]
+        combined = even + odd
+        cipher_hex, key_hex, length = self._stream_cipher(combined)
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        even_len = (len(raw) + 1) // 2
+        n = len(raw)
+        code = (
+            f"(lambda _c: bytes(_c[_i // 2] if _i % 2 == 0 else _c[{even_len} + _i // 2] "
+            f"for _i in range({n})))({decoded}).decode()"
+        )
+        return self._parse_expr(code)
+
+    def _encode_pair_swap(self, s: str) -> ast.expr:
+        """相邻字节两两交换：对合变换（再交换一次即还原），尾字节保持原位。"""
+        raw = s.encode("utf-8")
+        swapped = bytearray(raw)
+        for i in range(0, len(swapped) - 1, 2):
+            swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+        cipher_hex, key_hex, length = self._stream_cipher(bytes(swapped))
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        code = (
+            f"(lambda _c: b''.join(_c[_j + 1:_j + 2] + _c[_j:_j + 1] if _j + 1 < len(_c) "
+            f"else _c[_j:_j + 1] for _j in range(0, len(_c), 2)))({decoded}).decode()"
+        )
+        return self._parse_expr(code)
+
+    def _encode_add_cipher(self, s: str) -> ast.expr:
+        """字节模加偏移：密文 = (原文 + k) & 255，还原时逐字节减 k。"""
+        k = self._rng.randint(1, 255)
+        added = bytes((b + k) & 255 for b in s.encode("utf-8"))
+        cipher_hex, key_hex, length = self._stream_cipher(added)
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        code = f"bytes([(_b - {k}) & 255 for _b in {decoded}]).decode()"
+        return self._parse_expr(code)
+
+    def _encode_block_reverse(self, s: str) -> ast.expr:
+        """分块反转：按块大小 c 切片，每块内部反转（对合变换）。"""
+        c = self._rng.randint(2, 5)
+        raw = s.encode("utf-8")
+        blocks = b"".join(raw[i:i + c][::-1] for i in range(0, len(raw), c))
+        cipher_hex, key_hex, length = self._stream_cipher(blocks)
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        code = (
+            f"(lambda _c: b''.join(_c[_j:_j + {c}][::-1] for _j in range(0, len(_c), {c})))"
+            f"({decoded}).decode()"
+        )
+        return self._parse_expr(code)
+
+    def _encode_nibble_swap(self, s: str) -> ast.expr:
+        """每字节高低 4 位互换（对合变换，再互换一次即还原）。"""
+        raw = s.encode("utf-8")
+        swapped = bytes(((b & 15) << 4) | (b >> 4) for b in raw)
+        cipher_hex, key_hex, length = self._stream_cipher(swapped)
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        code = (f"bytes([((_b & 15) << 4) | (_b >> 4) for _b in {decoded}]).decode()")
+        return self._parse_expr(code)
+
+    def _encode_byte_not(self, s: str) -> ast.expr:
+        """逐字节取反（对合变换：255 - b，等价 b ^ 255）。"""
+        raw = s.encode("utf-8")
+        inverted = bytes(255 - b for b in raw)
+        cipher_hex, key_hex, length = self._stream_cipher(inverted)
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        code = f"bytes([255 - _b for _b in {decoded}]).decode()"
+        return self._parse_expr(code)
+
+    def _encode_xor_rolling(self, s: str) -> ast.expr:
+        """前缀异或链：密文 c[i] = 原文 p[i] ^ c[i-1]（c[-1] = 随机盐）。
+
+        解码 p[i] = c[i] ^ c[i-1]，c[-1] 同盐；链式依赖使逐字节独立解密失效。
+        """
+        salt = self._rng.randint(1, 255)
+        raw = s.encode("utf-8")
+        chain = list(itertools.accumulate(raw, lambda x, y: x ^ y, initial=salt))[1:]
+        cipher_hex, key_hex, length = self._stream_cipher(bytes(chain))
+        b64 = base64.b64encode(bytes.fromhex(cipher_hex)).decode()
+        payload = f"__import__('base64').b64decode({b64!r})"
+        decoded = self._stream_bytes_expr(payload, key_hex, length)
+        code = (f"bytes(__import__('operator').xor(_a, _b) for _a, _b in "
+                f"zip(bytes([{salt}]) + {decoded}, {decoded})).decode()")
+        return self._parse_expr(code)
+
     def _choose_string_encoder(self, s: str):
         available = list(self.string_methods)
         if len(s) < 10 and "zlib-base64" in available:
@@ -1858,6 +2313,14 @@ class Obfuscator(ast.NodeTransformer):
             available.remove("split-encode")
         if len(s) < 3 and "shuffle" in available:
             available.remove("shuffle")
+        if len(s) < 3 and "interleave" in available:
+            available.remove("interleave")
+        if len(s) < 3 and "bit-rot" in available:
+            available.remove("bit-rot")
+        if len(s) < 4 and "pair-swap" in available:
+            available.remove("pair-swap")
+        if len(s) < 6 and "block-reverse" in available:
+            available.remove("block-reverse")
         if len(s) < 5 and "rot13-base64" in available:
             available.remove("rot13-base64")
         if len(s) < 8 and "hash-verify" in available:
@@ -1877,6 +2340,14 @@ class Obfuscator(ast.NodeTransformer):
             "rot13-base64": self._encode_rot13_base64,
             "hash-verify": self._encode_hash_verify,
             "zlib-xor": self._encode_zlib_xor,
+            "bit-rot": self._encode_bit_rot,
+            "interleave": self._encode_interleave,
+            "pair-swap": self._encode_pair_swap,
+            "add-cipher": self._encode_add_cipher,
+            "block-reverse": self._encode_block_reverse,
+            "nibble-swap": self._encode_nibble_swap,
+            "byte-not": self._encode_byte_not,
+            "xor-rolling": self._encode_xor_rolling,
         }
         return encoders.get(method, self._encode_xor_base64)
 
@@ -1886,7 +2357,9 @@ class Obfuscator(ast.NodeTransformer):
             return self._choose_string_encoder(s)(s)
 
         chainable = {"xor-base64", "hex-xor", "zlib-base64", "zlib-xor",
-                     "rot13-base64", "reverse"}
+                     "rot13-base64", "reverse", "bit-rot", "pair-swap",
+                     "add-cipher", "block-reverse", "nibble-swap", "byte-not",
+                     "xor-rolling"}
         available = [m for m in self.string_methods if m in chainable]
         if len(available) < 2:
             return self._choose_string_encoder(s)(s)
@@ -1945,6 +2418,90 @@ class Obfuscator(ast.NodeTransformer):
                 "__import__('base64').b64decode({data})", key_hex, length
             ) + ".decode()[::-1]"
             return data, template
+        if method == "bit-rot":
+            r = self._rng.randint(1, 7)
+            rotated = bytes(((b << r) & 255) | (b >> (8 - r)) for b in raw)
+            cipher_hex, key_hex, length = self._stream_cipher(rotated)
+            data = base64.b64encode(bytes.fromhex(cipher_hex)).decode("ascii")
+            template = (
+                f"bytes([((_b >> {r}) | ((_b << {8 - r}) & 255)) & 255 for _b in "
+                + self._stream_bytes_expr(
+                    "__import__('base64').b64decode({data})", key_hex, length
+                ) + "]).decode()"
+            )
+            return data, template
+        if method == "pair-swap":
+            swapped = bytearray(raw)
+            for i in range(0, len(swapped) - 1, 2):
+                swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+            cipher_hex, key_hex, length = self._stream_cipher(bytes(swapped))
+            data = base64.b64encode(bytes.fromhex(cipher_hex)).decode("ascii")
+            template = (
+                "(lambda _c: b''.join(_c[_j + 1:_j + 2] + _c[_j:_j + 1] if _j + 1 < len(_c) "
+                "else _c[_j:_j + 1] for _j in range(0, len(_c), 2)))("
+                + self._stream_bytes_expr(
+                    "__import__('base64').b64decode({data})", key_hex, length
+                ) + ").decode()"
+            )
+            return data, template
+        if method == "add-cipher":
+            k = self._rng.randint(1, 255)
+            added = bytes((b + k) & 255 for b in raw)
+            cipher_hex, key_hex, length = self._stream_cipher(added)
+            data = base64.b64encode(bytes.fromhex(cipher_hex)).decode("ascii")
+            template = (
+                f"bytes([(_b - {k}) & 255 for _b in "
+                + self._stream_bytes_expr(
+                    "__import__('base64').b64decode({data})", key_hex, length
+                ) + "]).decode()"
+            )
+            return data, template
+        if method == "block-reverse":
+            c = self._rng.randint(2, 5)
+            blocks = b"".join(raw[i:i + c][::-1] for i in range(0, len(raw), c))
+            cipher_hex, key_hex, length = self._stream_cipher(blocks)
+            data = base64.b64encode(bytes.fromhex(cipher_hex)).decode("ascii")
+            template = (
+                f"(lambda _c: b''.join(_c[_j:_j + {c}][::-1] for _j in range(0, len(_c), {c})))("
+                + self._stream_bytes_expr(
+                    "__import__('base64').b64decode({data})", key_hex, length
+                ) + ").decode()"
+            )
+            return data, template
+        if method == "nibble-swap":
+            swapped = bytes(((b & 15) << 4) | (b >> 4) for b in raw)
+            cipher_hex, key_hex, length = self._stream_cipher(swapped)
+            data = base64.b64encode(bytes.fromhex(cipher_hex)).decode("ascii")
+            template = (
+                "bytes([((_b & 15) << 4) | (_b >> 4) for _b in "
+                + self._stream_bytes_expr(
+                    "__import__('base64').b64decode({data})", key_hex, length
+                ) + "]).decode()"
+            )
+            return data, template
+        if method == "byte-not":
+            inverted = bytes(255 - b for b in raw)
+            cipher_hex, key_hex, length = self._stream_cipher(inverted)
+            data = base64.b64encode(bytes.fromhex(cipher_hex)).decode("ascii")
+            template = (
+                "bytes([255 - _b for _b in "
+                + self._stream_bytes_expr(
+                    "__import__('base64').b64decode({data})", key_hex, length
+                ) + "]).decode()"
+            )
+            return data, template
+        if method == "xor-rolling":
+            salt = self._rng.randint(1, 255)
+            chain = list(itertools.accumulate(raw, lambda x, y: x ^ y, initial=salt))[1:]
+            cipher_hex, key_hex, length = self._stream_cipher(bytes(chain))
+            data = base64.b64encode(bytes.fromhex(cipher_hex)).decode("ascii")
+            stream = self._stream_bytes_expr(
+                "__import__('base64').b64decode({data})", key_hex, length)
+            template = (
+                "bytes(__import__('operator').xor(_a, _b) for _a, _b in zip(bytes(["
+                + str(salt) + "]) + " + stream + ", " + stream + ")).decode()"
+            )
+            return data, template
         raise ValueError(f"unsupported chain method: {method}")
 
     def _build_chain_expr(self, s: str, chain: list[str]) -> ast.expr:
@@ -1966,12 +2523,26 @@ class Obfuscator(ast.NodeTransformer):
     # 数字混淆（10种方法）
     # ==========================================================
 
+    def _obfuscate_int_deep(self, val: int, depth: int) -> ast.AST:
+        """复合数字混淆：先随机生成一层混淆树，再递归混淆树内剩余的整数字面量。
+
+        替换保证值相等（每层输出恒等于输入），因此语义不变；
+        深度受限，防止嵌套爆炸。
+        """
+        node = self._obfuscate_int(val, self._rng.randrange(14))
+        if depth <= 1:
+            return node
+        transformer = _DeepNumberTransformer(self, depth, self._rng)
+        node = transformer.visit(node)
+        self.stats["deep_numbers"] += transformer.count
+        return node
+
     def _obfuscate_int(self, val: int, method: int) -> ast.AST:
         if val == 0:
             return self._obfuscate_zero()
         if val < 0:
             return self._obfuscate_negative(val)
-        m = method % 10
+        m = method % 14
         if m == 0:
             return self._int_xor(val)
         elif m == 1:
@@ -1990,8 +2561,56 @@ class Obfuscator(ast.NodeTransformer):
             return self._int_nested_lambda(val)
         elif m == 8:
             return self._int_len_range(val)
-        else:
+        elif m == 9:
             return self._int_pow_root(val)
+        elif m == 10:
+            # 乘加取整恒等：((x * k + c) // k) == x（k >= 1, 0 <= c < k）
+            k = self._rng.randint(2, 97)
+            c = self._rng.randint(0, k - 1)
+            return ast.BinOp(
+                left=ast.BinOp(
+                    left=ast.BinOp(
+                        left=ast.Constant(value=val), op=ast.Mult(), right=ast.Constant(value=k)),
+                    op=ast.Add(), right=ast.Constant(value=c)),
+                op=ast.FloorDiv(), right=ast.Constant(value=k),
+            )
+        elif m == 11:
+            # 或-减恒等：(x | k) - (k & ~x) == x（x >= 0）
+            k = self._rng.getrandbits(self._rng.randint(1, 24)) | 1
+            return ast.BinOp(
+                left=ast.BinOp(
+                    left=ast.Constant(value=val), op=ast.BitOr(), right=ast.Constant(value=k)),
+                op=ast.Sub(),
+                right=ast.BinOp(
+                    left=ast.Constant(value=k), op=ast.BitAnd(),
+                    right=ast.UnaryOp(op=ast.Invert(), operand=ast.Constant(value=val))),
+            )
+        elif m == 12:
+            # 掩码分解恒等：(x & m) + (x & ~m) == x（m 为任意掩码）
+            mask = self._rng.getrandbits(max(1, val.bit_length()))
+            return ast.BinOp(
+                left=ast.BinOp(
+                    left=ast.Constant(value=val), op=ast.BitAnd(),
+                    right=ast.Constant(value=mask)),
+                op=ast.Add(),
+                right=ast.BinOp(
+                    left=ast.Constant(value=val), op=ast.BitAnd(),
+                    right=ast.UnaryOp(op=ast.Invert(), operand=ast.Constant(value=mask))),
+            )
+        else:
+            # 模分解恒等：(x // k) * k + (x % k) == x（k >= 1，x >= 0）
+            k = self._rng.randint(2, 97)
+            return ast.BinOp(
+                left=ast.BinOp(
+                    left=ast.BinOp(
+                        left=ast.Constant(value=val), op=ast.FloorDiv(),
+                        right=ast.Constant(value=k)),
+                    op=ast.Mult(), right=ast.Constant(value=k)),
+                op=ast.Add(),
+                right=ast.BinOp(
+                    left=ast.Constant(value=val), op=ast.Mod(),
+                    right=ast.Constant(value=k)),
+            )
 
     def _obfuscate_zero(self) -> ast.AST:
         method = self._rng.randint(0, 6)
@@ -2036,7 +2655,7 @@ class Obfuscator(ast.NodeTransformer):
 
     def _obfuscate_negative(self, val: int) -> ast.AST:
         abs_val = abs(val)
-        inner = self._obfuscate_int(abs_val, self._rng.randint(0, 9))
+        inner = self._obfuscate_int(abs_val, self._rng.randint(0, 13))
         return ast.UnaryOp(op=ast.USub(), operand=inner)
 
     def _int_xor(self, val: int) -> ast.AST:
@@ -2195,9 +2814,14 @@ class Obfuscator(ast.NodeTransformer):
             else:
                 return self._parse_expr("float('-inf')")
         if val == 0.0:
-            return self._obfuscate_float_zero()
+            zero = self._obfuscate_float_zero()
+            # 保留 -0.0 的符号位：源码中的 -0.0 常被解析为 UnaryOp，
+            # 但其他语法路径（如常量折叠后的节点）仍可能直接传入 -0.0
+            if math.copysign(1.0, val) < 0.0:
+                return ast.UnaryOp(op=ast.USub(), operand=zero)
+            return zero
 
-        method = self._rng.randint(0, 4)
+        method = self._rng.randint(0, 5)
         if method == 0:
             return self._float_hex(val)
         elif method == 1:
@@ -2206,8 +2830,10 @@ class Obfuscator(ast.NodeTransformer):
             return self._float_int_div(val)
         elif method == 3:
             return self._float_struct(val)
-        else:
+        elif method == 4:
             return self._float_math(val)
+        else:
+            return self._float_struct_split(val)
 
     def _obfuscate_float_zero(self) -> ast.AST:
         method = self._rng.randint(0, 2)
@@ -2215,7 +2841,13 @@ class Obfuscator(ast.NodeTransformer):
             return self._parse_expr("0.0")
         elif method == 1:
             n = self._rng.randint(1, 100)
-            return self._parse_expr(f"float({n} - {n})")
+            # 两个相等的操作数各自再走一遍整数混淆
+            a = self._obfuscate_int(n, self._rng.randrange(14))
+            b = self._obfuscate_int(n, self._rng.randrange(14))
+            return ast.Call(
+                func=ast.Name(id="float", ctx=ast.Load()),
+                args=[ast.BinOp(left=a, op=ast.Sub(), right=b)], keywords=[],
+            )
         else:
             return self._parse_expr("float(0)")
 
@@ -2244,6 +2876,41 @@ class Obfuscator(ast.NodeTransformer):
             f"__import__('struct').unpack('>d', bytes.fromhex({repr(hex_str)}))[0]"
         )
 
+    def _float_struct_split(self, val: float) -> ast.AST:
+        """把 double 的 8 字节位模式拆成两个 32 位整数分别混淆存放，运行期重组。
+
+        IEEE-754 位模式经 big-endian 拆分/重组是精确往返。
+        """
+        hi, lo = struct.unpack(">II", struct.pack(">d", val))
+        hi_node = self._obfuscate_int(hi, self._rng.randrange(14))
+        lo_node = self._obfuscate_int(lo, self._rng.randrange(14))
+        return ast.Subscript(
+            value=ast.Call(
+                func=ast.Attribute(
+                    value=ast.Call(
+                        func=ast.Name(id="__import__", ctx=ast.Load()),
+                        args=[ast.Constant(value="struct")], keywords=[],
+                    ),
+                    attr="unpack", ctx=ast.Load(),
+                ),
+                args=[
+                    ast.Constant(value=">d"),
+                    ast.Call(
+                        func=ast.Attribute(
+                            value=ast.Call(
+                                func=ast.Name(id="__import__", ctx=ast.Load()),
+                                args=[ast.Constant(value="struct")], keywords=[],
+                            ),
+                            attr="pack", ctx=ast.Load(),
+                        ),
+                        args=[ast.Constant(value=">II"), hi_node, lo_node], keywords=[],
+                    ),
+                ],
+                keywords=[],
+            ),
+            slice=ast.Constant(value=0), ctx=ast.Load(),
+        )
+
     def _float_math(self, val: float) -> ast.AST:
         if val > 0 and val == round(val, 6):
             sqrt_val = round(math.sqrt(val), 10)
@@ -2270,6 +2937,8 @@ class Obfuscator(ast.NodeTransformer):
     # ==========================================================
 
     def _obfuscate_bool(self, val: bool) -> ast.expr:
+        n = self._rng.randint(1, 100)
+        m = self._rng.randint(1, 100)
         if val:
             patterns = [
                 f"{self._rng.randint(1,100)} > 0",
@@ -2282,6 +2951,21 @@ class Obfuscator(ast.NodeTransformer):
                 "(lambda: True)()",
                 f"any([True])",
                 f"len(set([{self._rng.randint(1,100)}])) == 1",
+                f"({n} ^ {n}) == 0",
+                f"({n} * {n}) >= {n}",
+                f"abs(-{n}) == {n}",
+                f"max([{n}]) == {n}",
+                f"[{n}].index({n}) == 0",
+                f"int(str({n})) == {n}",
+                f"float({n}).is_integer()",
+                f"'1'.isdigit()",
+                f"bool({n + 1} - {n})",
+                f"set([{n}]) == set([{n}])",
+                f"({n} % {n}) == 0",
+                f"str({n}).isdigit()",
+                f"({n},) <= ({n}, {n})",
+                f"range({n})[0] == 0",
+                f"divmod({n}, {n + 1})[0] == 0",
             ]
         else:
             patterns = [
@@ -2295,6 +2979,21 @@ class Obfuscator(ast.NodeTransformer):
                 "0 > 1",
                 "all([False])",
                 "len(set()) == 1",
+                f"({n} ^ {n}) != 0",
+                f"({n} * {n}) < 0",
+                f"abs(-{n}) != {n}",
+                f"int(str({n})) != {n}",
+                f"({m},) == ({m}, {m})",
+                f"len([{n}]) > 1",
+                f"'x' in 'abc'",
+                f"({n} != {n})",
+                f"set([{n}]) != set([{n}])",
+                f"({n} < {n})",
+                f"str({n}).isalpha()",
+                f"({n},) > ({n}, {n})",
+                f"({n} // {n}) == 2",
+                f"'a' * {n} == 'b' * {n}",
+                f"divmod({n}, {n + 1})[0] == 1",
             ]
         self.stats["bools_obscured"] += 1
         return self._parse_expr(self._rng.choice(patterns))
@@ -2346,7 +3045,31 @@ class Obfuscator(ast.NodeTransformer):
             if val.bit_length() <= 256 and not self._in_match_pattern():
                 try:
                     if abs(val) < 100000:
-                        new_node = self._obfuscate_int(val, self._rng.randrange(10))
+                        if (self.deep_numbers and val != 0
+                                and (self.randomized_flatten or self._rng.random() < 0.4)):
+                            new_node = self._obfuscate_int_deep(val, 2)
+                        else:
+                            new_node = self._obfuscate_int(val, self._rng.randrange(14))
+                    elif self._rng.random() < 0.5:
+                        # 加掩码双步：n = (val + k1) ^ k2，还原 (n ^ k2) - k1
+                        k1 = self._rng.getrandbits(val.bit_length() + 3)
+                        k2 = self._rng.getrandbits(val.bit_length() + 4) | 1
+                        new_node = ast.Call(
+                            func=ast.Lambda(
+                                args=ast.arguments(
+                                    posonlyargs=[], args=[ast.arg(arg="n")], kwonlyargs=[],
+                                    kw_defaults=[], defaults=[],
+                                ),
+                                body=ast.BinOp(
+                                    left=ast.BinOp(
+                                        left=ast.Name(id="n", ctx=ast.Load()),
+                                        op=ast.BitXor(), right=ast.Constant(value=k2),
+                                    ),
+                                    op=ast.Sub(), right=ast.Constant(value=k1),
+                                ),
+                            ),
+                            args=[ast.Constant(value=(val + k1) ^ k2)], keywords=[],
+                        )
                     else:
                         mask = self._rng.getrandbits(val.bit_length()) | 1
                         # The local parameter keeps constant folding from reconstructing val.
@@ -2386,16 +3109,86 @@ class Obfuscator(ast.NodeTransformer):
     def _can_obfuscate_container(self) -> bool:
         return self.container_obfuscate and not self._in_annotation() and not self._in_fstring()
 
+    def _split_container_display(self, node: ast.expr, k: int, *, is_tuple: bool) -> ast.AST:
+        """按切分点把容器显示表达式拆成两段展开。
+
+        旧实现复制元素表达式生成 [*lst[:k], *copy[k:]]，同一个列表/元组显示
+        表达式出现两次，其中的元素（可能带副作用）会被求值两次；这里先用
+        lambda 把整个表达式求值一次并绑定到临时参数，再从同一个值上切片。
+        """
+        param = self._generate_name("s")
+        first = ast.Subscript(
+            value=ast.Name(id=param, ctx=ast.Load()),
+            slice=ast.Slice(lower=None, upper=ast.Constant(value=k), step=None),
+            ctx=ast.Load(),
+        )
+        second = ast.Subscript(
+            value=ast.Name(id=param, ctx=ast.Load()),
+            slice=ast.Slice(lower=ast.Constant(value=k), upper=None, step=None),
+            ctx=ast.Load(),
+        )
+        elts = [ast.Starred(value=first, ctx=ast.Load()), ast.Starred(value=second, ctx=ast.Load())]
+        body: ast.expr = ast.Tuple(elts=elts, ctx=ast.Load()) if is_tuple else ast.List(elts=elts, ctx=ast.Load())
+        return ast.Call(
+            func=ast.Lambda(
+                args=ast.arguments(
+                    posonlyargs=[], args=[ast.arg(arg=param)], vararg=None,
+                    kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[],
+                ),
+                body=body,
+            ),
+            args=[node], keywords=[],
+        )
+
     def visit_List(self, node: ast.List) -> ast.AST:
         self.generic_visit(node)
         if (isinstance(node.ctx, ast.Load) and self._can_obfuscate_container()
             and self._rng.random() < 0.2):
             self.stats["containers_obfuscated"] += 1
-            return ast.List(elts=[ast.Starred(value=node, ctx=ast.Load())], ctx=ast.Load())
+            variant = self._rng.randrange(3)
+            if variant == 0:
+                return ast.List(elts=[ast.Starred(value=node, ctx=ast.Load())], ctx=ast.Load())
+            if variant == 1 and len(node.elts) >= 2:
+                # 随机切分点拼接：整个显示表达式只求值一次，再按切分点展开两段
+                k = self._rng.randint(1, len(node.elts) - 1)
+                return self._split_container_display(node, k, is_tuple=False)
+            # 先反转展开再整体反转还原：[*lst[::-1]][::-1]
+            return ast.Subscript(
+                value=ast.List(elts=[ast.Starred(value=ast.Subscript(
+                    value=node,
+                    slice=ast.Slice(lower=None, upper=None, step=ast.Constant(value=-1)),
+                    ctx=ast.Load(),
+                ), ctx=ast.Load())], ctx=ast.Load()),
+                slice=ast.Slice(lower=None, upper=None, step=ast.Constant(value=-1)),
+                ctx=ast.Load(),
+            )
         return node
 
     def visit_Tuple(self, node: ast.Tuple) -> ast.AST:
         self.generic_visit(node)
+        if isinstance(node.ctx, ast.Load) and node.elts and self._can_obfuscate_container():
+            parent = self.parent_stack[-2] if len(self.parent_stack) > 1 else None
+            if isinstance(parent, ast.Subscript) and parent.slice is node:
+                return node
+            if self._rng.random() < 0.15:
+                self.stats["containers_obfuscated"] += 1
+                variant = self._rng.randrange(3)
+                if variant == 0:
+                    return ast.Tuple(elts=[ast.Starred(value=node, ctx=ast.Load())], ctx=ast.Load())
+                if variant == 1 and len(node.elts) >= 2:
+                    # 随机切分点拼接：整个显示表达式只求值一次，再按切分点展开两段
+                    k = self._rng.randint(1, len(node.elts) - 1)
+                    return self._split_container_display(node, k, is_tuple=True)
+                # 先反转展开再整体反转还原：(*tpl[::-1],)[::-1]
+                return ast.Subscript(
+                    value=ast.Tuple(elts=[ast.Starred(value=ast.Subscript(
+                        value=node,
+                        slice=ast.Slice(lower=None, upper=None, step=ast.Constant(value=-1)),
+                        ctx=ast.Load(),
+                    ), ctx=ast.Load())], ctx=ast.Load()),
+                    slice=ast.Slice(lower=None, upper=None, step=ast.Constant(value=-1)),
+                    ctx=ast.Load(),
+                )
         if isinstance(node.ctx, ast.Load) and not node.elts and self._can_obfuscate_container():
             parent = self.parent_stack[-2] if len(self.parent_stack) > 1 else None
             if isinstance(parent, ast.Subscript) and parent.slice is node:
@@ -2408,6 +3201,9 @@ class Obfuscator(ast.NodeTransformer):
         self.generic_visit(node)
         if self._can_obfuscate_container() and self._rng.random() < 0.25:
             self.stats["containers_obfuscated"] += 1
+            if self._rng.random() < 0.5:
+                # 星号展开：{*s}，重建集合且不依赖全局 set 绑定
+                return ast.Set(elts=[ast.Starred(value=node, ctx=ast.Load())], ctx=ast.Load())
             return self._wrap_once(node)
         return node
 
@@ -2417,6 +3213,29 @@ class Obfuscator(ast.NodeTransformer):
         self.generic_visit(node)
         if literal_keys and self._can_obfuscate_container() and (not node.keys or self._rng.random() < 0.25):
             self.stats["containers_obfuscated"] += 1
+            variant = self._rng.randrange(3)
+            if variant == 0:
+                return ast.Dict(keys=[None], values=[node])
+            if variant == 1:
+                # 双层展开：{**d, **{}}，键序保持不变
+                return ast.Dict(keys=[None, None], values=[node, ast.Dict(keys=[], values=[])])
+            # 推导式重建：{k: v for k, v in d.items()}，键序与值等价保持
+            if node.keys:
+                return ast.DictComp(
+                    key=ast.Name(id="_k", ctx=ast.Load()),
+                    value=ast.Name(id="_v", ctx=ast.Load()),
+                    generators=[ast.comprehension(
+                        target=ast.Tuple(elts=[
+                            ast.Name(id="_k", ctx=ast.Store()),
+                            ast.Name(id="_v", ctx=ast.Store()),
+                        ], ctx=ast.Store()),
+                        iter=ast.Call(
+                            func=ast.Attribute(value=node, attr="items", ctx=ast.Load()),
+                            args=[], keywords=[],
+                        ),
+                        ifs=[], is_async=0,
+                    )],
+                )
             return ast.Dict(keys=[None], values=[node])
         return node
 
@@ -2426,14 +3245,231 @@ class Obfuscator(ast.NodeTransformer):
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
+        if (self.mba and self.mba_depth > 0 and not self._in_match_pattern()
+                and not self._in_annotation() and not self._in_fstring()):
+            budget = self._rng.randint(1, self.mba_depth)
+            node = self._mba_expand(node, budget)
         if (self.binop_wrap and self._rng.random() < 0.2 and not self._in_match_pattern()
             and not self._in_annotation() and not self._in_fstring()):
             self.stats["binops_wrapped"] += 1
             return self._wrap_once(node)
         return node
 
-    @staticmethod
-    def _wrap_once(node: ast.expr) -> ast.Subscript:
+    # ==========================================================
+    # MBA（混合布尔-算术）表达式混淆
+    # ==========================================================
+
+    def _is_int_expr(self, node: ast.expr) -> bool:
+        """保守判断表达式是否"可证明为 int"。
+
+        MBA 恒等式依赖位运算语义，套在 float 上会直接 TypeError，
+        因此只有整型字面量、整型运算链和 len/ord/id/hash 调用才放行。
+        """
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int
+        if isinstance(node, ast.UnaryOp):
+            return isinstance(node.op, (ast.USub, ast.UAdd, ast.Invert)) and self._is_int_expr(node.operand)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod,
+                                    ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift)):
+                return self._is_int_expr(node.left) and self._is_int_expr(node.right)
+            return False
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            return node.func.id in ("len", "ord", "id", "hash")
+        if isinstance(node, ast.IfExp):
+            return self._is_int_expr(node.body) and self._is_int_expr(node.orelse)
+        return False
+
+    def _mba_builder(self, op: ast.operator):
+        """按运算符返回随机 MBA 恒等式构造器。
+
+        所有恒等式对 Python 任意整数（含负数，无限二补码）成立：
+          a + b = (a ^ b) + 2*(a & b) = (a | b) + (a & b)
+          a - b = (a + ~b) + 1 = (a ^ b) - 2*(~a & b) = (a & ~b) - (~a & b)
+          a ^ b = (a | b) - (a & b) = (a & ~b) + (~a & b)
+          a | b = (a & b) + (a ^ b) = a + b - (a & b)
+          a & b = (a | b) - (a ^ b) = a + b - (a | b)
+        """
+        def _inv(expr: ast.expr) -> ast.UnaryOp:
+            return ast.UnaryOp(op=ast.Invert(), operand=expr)
+
+        def _bin(left: ast.expr, op, right: ast.expr) -> ast.BinOp:
+            return ast.BinOp(left=left, op=op, right=right)
+
+        def _c(value: int) -> ast.Constant:
+            return ast.Constant(value=value)
+
+        choices: list = []
+        if isinstance(op, ast.Add):
+            choices = [
+                lambda a, b: _bin(_bin(a, ast.BitXor(), b), ast.Add(),
+                                  _bin(_c(2), ast.Mult(), _bin(a, ast.BitAnd(), b))),
+                lambda a, b: _bin(_bin(a, ast.BitOr(), b), ast.Add(), _bin(a, ast.BitAnd(), b)),
+                lambda a, b: _bin(_bin(_c(2), ast.Mult(), _bin(a, ast.BitOr(), b)), ast.Sub(),
+                                  _bin(a, ast.BitXor(), b)),
+                # 进位形式：(a ^ b) + ((a & b) << 1)
+                lambda a, b: _bin(_bin(a, ast.BitXor(), b), ast.Add(),
+                                  _bin(_bin(a, ast.BitAnd(), b), ast.LShift(), _c(1))),
+                # 混合形式：(a | b) - (a & b) = a ^ b，再加双倍交集补回进位
+                lambda a, b: _bin(_bin(_bin(a, ast.BitOr(), b), ast.Sub(),
+                                       _bin(a, ast.BitAnd(), b)), ast.Add(),
+                                  _bin(_bin(a, ast.BitAnd(), b), ast.LShift(), _c(1))),
+                # 取反嵌套：~x = -x - 1，故 ~(~a - b) = a + b
+                lambda a, b: _inv(_bin(_inv(a), ast.Sub(), b)),
+                # 不交位或 = 两者之和：((a ^ b) | (a & b)) = a | b，再加交集
+                lambda a, b: _bin(_bin(_bin(a, ast.BitXor(), b), ast.BitOr(),
+                                       _bin(a, ast.BitAnd(), b)), ast.Add(),
+                                  _bin(a, ast.BitAnd(), b)),
+            ]
+        elif isinstance(op, ast.Sub):
+            choices = [
+                lambda a, b: _bin(_bin(a, ast.Add(), _inv(b)), ast.Add(), _c(1)),
+                lambda a, b: _bin(_bin(a, ast.BitXor(), b), ast.Sub(),
+                                  _bin(_c(2), ast.Mult(), _bin(_inv(a), ast.BitAnd(), b))),
+                lambda a, b: _bin(_bin(a, ast.BitAnd(), _inv(b)), ast.Sub(),
+                                  _bin(_inv(a), ast.BitAnd(), b)),
+                lambda a, b: _bin(_bin(_bin(a, ast.BitOr(), b), ast.Sub(), b), ast.Sub(),
+                                  _bin(_inv(a), ast.BitAnd(), b)),
+                # 移位形式：(a ^ b) - ((~a & b) << 1)
+                lambda a, b: _bin(_bin(a, ast.BitXor(), b), ast.Sub(),
+                                  _bin(_bin(_inv(a), ast.BitAnd(), b), ast.LShift(), _c(1))),
+                # 取反嵌套：~(b + ~a) = -(b - a - 1) - 1 = a - b
+                lambda a, b: _inv(_bin(b, ast.Add(), _inv(a))),
+            ]
+        elif isinstance(op, ast.BitXor):
+            choices = [
+                lambda a, b: _bin(_bin(a, ast.BitOr(), b), ast.Sub(), _bin(a, ast.BitAnd(), b)),
+                lambda a, b: _bin(_bin(a, ast.BitAnd(), _inv(b)), ast.Add(),
+                                  _bin(_inv(a), ast.BitAnd(), b)),
+                lambda a, b: _bin(_bin(a, ast.BitOr(), b), ast.BitAnd(), _inv(_bin(a, ast.BitAnd(), b))),
+                # 反推加法恒等式：a ^ b = (a + b) - 2 * (a & b)
+                lambda a, b: _bin(_bin(a, ast.Add(), b), ast.Sub(),
+                                  _bin(_c(2), ast.Mult(), _bin(a, ast.BitAnd(), b))),
+                # 或与异或形式：(a | b) ^ (a & b) = a ^ b（相同位抵消）
+                lambda a, b: _bin(_bin(a, ast.BitOr(), b), ast.BitXor(),
+                                  _bin(a, ast.BitAnd(), b)),
+            ]
+        elif isinstance(op, ast.BitOr):
+            choices = [
+                lambda a, b: _bin(_bin(a, ast.BitAnd(), b), ast.Add(), _bin(a, ast.BitXor(), b)),
+                lambda a, b: _bin(_bin(a, ast.Add(), b), ast.Sub(), _bin(a, ast.BitAnd(), b)),
+                lambda a, b: _inv(_bin(_inv(a), ast.BitAnd(), _inv(b))),
+                # 不交位分解：(a ^ b) | (a & b) = a | b
+                lambda a, b: _bin(_bin(a, ast.BitXor(), b), ast.BitOr(), _bin(a, ast.BitAnd(), b)),
+                # 嵌套形式：a ^ (a & b) = a & ~b，再与 b 取或 = a | b
+                lambda a, b: _bin(_bin(a, ast.BitXor(), _bin(a, ast.BitAnd(), b)),
+                                  ast.BitOr(), b),
+            ]
+        elif isinstance(op, ast.BitAnd):
+            choices = [
+                lambda a, b: _bin(_bin(a, ast.BitOr(), b), ast.Sub(), _bin(a, ast.BitXor(), b)),
+                lambda a, b: _bin(_bin(a, ast.Add(), b), ast.Sub(), _bin(a, ast.BitOr(), b)),
+                lambda a, b: _inv(_bin(_inv(a), ast.BitOr(), _inv(b))),
+                # (a | b) ^ (a ^ b) = a & b
+                lambda a, b: _bin(_bin(a, ast.BitOr(), b), ast.BitXor(), _bin(a, ast.BitXor(), b)),
+                # 补集相交：(a | b) & ~(a ^ b) = a & b（相同位中均为 1 的部分）
+                lambda a, b: _bin(_bin(a, ast.BitOr(), b), ast.BitAnd(),
+                                  _inv(_bin(a, ast.BitXor(), b))),
+            ]
+        if not choices:
+            return None
+        return self._rng.choice(choices)
+
+    def _mba_expand(self, node: ast.expr, budget: int) -> ast.expr:
+        """把当前算术根节点改写为随机 MBA 恒等式，预算递减地向下扩散。"""
+        if budget <= 0 or not isinstance(node, ast.BinOp):
+            return node
+        builder = self._mba_builder(node.op)
+        if builder is None:
+            return node
+        if not (self._is_int_expr(node.left) and self._is_int_expr(node.right)):
+            return node
+        left = self._mba_expand(node.left, budget - 1)
+        right = self._mba_expand(node.right, budget - 1)
+        self.stats["mba_rewrites"] += 1
+        return builder(left, right)
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+        self.generic_visit(node)
+        if (self.mba and self.mba_depth > 0 and not self._in_match_pattern()
+                and not self._in_annotation() and not self._in_fstring()):
+            # 一元恒等式（仅限可证明为 int 的操作数）：
+            #   -(x) = ~x + 1 = (x ^ -1) + 1 = ~(x - 1)    ~x = -(x) - 1 = x ^ -1 = -(x + 1)
+            if (isinstance(node.op, ast.USub) and self._is_int_expr(node.operand)
+                    and self._rng.random() < 0.5):
+                self.stats["mba_rewrites"] += 1
+                form = self._rng.randrange(3)
+                if form == 0:
+                    return ast.BinOp(
+                        left=ast.UnaryOp(op=ast.Invert(), operand=node.operand),
+                        op=ast.Add(),
+                        right=ast.Constant(value=1),
+                    )
+                if form == 1:
+                    return ast.BinOp(
+                        left=ast.BinOp(
+                            left=node.operand, op=ast.BitXor(), right=ast.Constant(value=-1)),
+                        op=ast.Add(),
+                        right=ast.Constant(value=1),
+                    )
+                # ~(x - 1) = -(x - 1) - 1 = -x
+                return ast.UnaryOp(
+                    op=ast.Invert(),
+                    operand=ast.BinOp(left=node.operand, op=ast.Sub(),
+                                      right=ast.Constant(value=1)),
+                )
+            if (isinstance(node.op, ast.Invert) and self._is_int_expr(node.operand)
+                    and self._rng.random() < 0.5):
+                self.stats["mba_rewrites"] += 1
+                form = self._rng.randrange(3)
+                if form == 0:
+                    return ast.BinOp(
+                        left=ast.UnaryOp(op=ast.USub(), operand=node.operand),
+                        op=ast.Sub(),
+                        right=ast.Constant(value=1),
+                    )
+                if form == 1:
+                    return ast.BinOp(
+                        left=node.operand, op=ast.BitXor(), right=ast.Constant(value=-1),
+                    )
+                # -(x + 1) = -x - 1 = ~x
+                return ast.UnaryOp(
+                    op=ast.USub(),
+                    operand=ast.BinOp(left=node.operand, op=ast.Add(),
+                                      right=ast.Constant(value=1)),
+                )
+        return node
+
+    def _wrap_once(self, node: ast.expr) -> ast.expr:
+        """表达式包裹：随机选用元组下标 / 字典取值 / lambda 调用 / 列表下标 / 短路合取五种形式。
+
+        五种形式均逐值等价；lambda 形式仅在包裹目标不含海象表达式时使用，
+        避免把 := 绑定目标挪进 lambda 作用域。
+        """
+        variant = self._rng.randrange(5)
+        if variant == 0:
+            return ast.Subscript(value=ast.Tuple(elts=[node], ctx=ast.Load()),
+                                 slice=ast.Constant(value=0), ctx=ast.Load())
+        if variant == 1:
+            return ast.Subscript(
+                value=ast.Dict(keys=[ast.Constant(value="w")], values=[node]),
+                slice=ast.Constant(value="w"), ctx=ast.Load(),
+            )
+        if variant == 3:
+            return ast.Subscript(value=ast.List(elts=[node], ctx=ast.Load()),
+                                 slice=ast.Constant(value=0), ctx=ast.Load())
+        if variant == 4:
+            # True and X 恒返回 X：求值次数与真值均不变，且不引入新作用域
+            return ast.BoolOp(op=ast.And(), values=[ast.Constant(value=True), node])
+        if not any(isinstance(sub, ast.NamedExpr) for sub in ast.walk(node)):
+            return ast.Call(
+                func=ast.Lambda(
+                    args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="_w")],
+                                       kwonlyargs=[], kw_defaults=[], defaults=[]),
+                    body=ast.Name(id="_w", ctx=ast.Load()),
+                ),
+                args=[node], keywords=[],
+            )
         return ast.Subscript(value=ast.Tuple(elts=[node], ctx=ast.Load()),
                              slice=ast.Constant(value=0), ctx=ast.Load())
 
@@ -2456,13 +3492,19 @@ class Obfuscator(ast.NodeTransformer):
                 return self._rng.choice(frame)
         return None
 
-    def _make_opaque_true_expr(self) -> ast.expr:
-        template = _make_opaque_true(self._rng, self._enclosing_param())
+    def _make_opaque_true_expr(self, tier: str = "static") -> ast.expr:
+        if tier == "runtime" and self._opaque_anchor:
+            template = _make_runtime_true(self._rng, self._opaque_anchor)
+        else:
+            template = _make_opaque_true(self._rng, self._enclosing_param())
         self.stats["opaque_predicates"] += 1
         return self._parse_expr(template)
 
-    def _make_opaque_false_expr(self) -> ast.expr:
-        template = _make_opaque_false(self._rng, self._enclosing_param())
+    def _make_opaque_false_expr(self, tier: str = "static") -> ast.expr:
+        if tier == "runtime" and self._opaque_anchor:
+            template = _make_runtime_false(self._rng, self._opaque_anchor)
+        else:
+            template = _make_opaque_false(self._rng, self._enclosing_param())
         self.stats["opaque_predicates"] += 1
         return self._parse_expr(template)
 
@@ -2488,7 +3530,7 @@ class Obfuscator(ast.NodeTransformer):
         if self.conditional_wrap:
             node.test = self._rewrite_bool_test(node.test)
         if self.opaque_predicates and self._rng.random() < self.opaque_prob:
-            opaque = self._make_opaque_true_expr()
+            opaque = self._make_opaque_true_expr(tier="runtime")
             if self._rng.random() < 0.5:
                 node.test = ast.BoolOp(op=ast.And(), values=[opaque, node.test])
             else:
@@ -2500,7 +3542,7 @@ class Obfuscator(ast.NodeTransformer):
         if self.conditional_wrap:
             node.test = self._rewrite_bool_test(node.test)
         if self.opaque_predicates and self._rng.random() < self.opaque_prob * 0.8:
-            opaque = self._make_opaque_true_expr()
+            opaque = self._make_opaque_true_expr(tier="runtime")
             if self._rng.random() < 0.5:
                 node.test = ast.BoolOp(op=ast.And(), values=[opaque, node.test])
             else:
@@ -2510,7 +3552,7 @@ class Obfuscator(ast.NodeTransformer):
     def visit_For(self, node: ast.For) -> ast.For:
         self.generic_visit(node)
         if self.opaque_predicates and self._rng.random() < self.opaque_prob * 0.6:
-            opaque = self._make_opaque_true_expr()
+            opaque = self._make_opaque_true_expr(tier="runtime")
             new_iter = ast.IfExp(
                 test=opaque,
                 body=node.iter,
@@ -2574,7 +3616,7 @@ class Obfuscator(ast.NodeTransformer):
         return ast.If(test=opaque_false, body=fake_body, orelse=[])
 
     def _make_fake_code_body(self) -> list[ast.stmt]:
-        pattern = self._rng.randint(0, 11)
+        pattern = self._rng.randint(0, 16)
         if pattern == 0:
             jv = self._generate_name("d")
             val = self._rng.randint(0, 10000)
@@ -2764,7 +3806,7 @@ class Obfuscator(ast.NodeTransformer):
                     ),
                 ),
             ]
-        else:
+        elif pattern == 11:
             jv = self._generate_name("d")
             return [
                 ast.Assign(
@@ -2785,13 +3827,83 @@ class Obfuscator(ast.NodeTransformer):
                     ),
                 ),
             ]
+        elif pattern == 12:
+            # 伪类定义（死代码分支，永不执行）
+            return [ast.ClassDef(
+                name=self._generate_name("d"), bases=[], keywords=[],
+                body=[ast.Pass()], decorator_list=[],
+            )]
+        elif pattern == 13:
+            # 伪嵌套函数定义（死代码分支，永不执行）
+            return [ast.FunctionDef(
+                name=self._generate_name("d"),
+                args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="_u")], kwonlyargs=[],
+                                   kw_defaults=[], defaults=[]),
+                body=[ast.Return(value=ast.Constant(value=None))],
+                decorator_list=[], returns=None,
+            )]
+        elif pattern == 14:
+            # 伪异步函数定义（含 await 表达式；死代码分支，永不执行）
+            return [ast.AsyncFunctionDef(
+                name=self._generate_name("d"),
+                args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="_u")], kwonlyargs=[],
+                                   kw_defaults=[], defaults=[]),
+                body=[
+                    ast.Expr(value=ast.Await(value=ast.Constant(value=None))),
+                    ast.Return(value=ast.Constant(value=self._rng.randint(0, 99))),
+                ],
+                decorator_list=[], returns=None,
+            )]
+        elif pattern == 15:
+            # 伪 with 上下文（object() 上下文管理器；死代码分支，永不执行）
+            jv = self._generate_name("d")
+            return [ast.With(
+                items=[ast.withitem(
+                    context_expr=ast.Call(
+                        func=ast.Name(id="object", ctx=ast.Load()), args=[], keywords=[]),
+                    optional_vars=None,
+                )],
+                body=[
+                    ast.Assign(
+                        targets=[ast.Name(id=jv, ctx=ast.Store())],
+                        value=ast.Constant(value=self._rng.randint(0, 999)),
+                    ),
+                    ast.Pass(),
+                ],
+            )]
+        elif pattern == 16:
+            # 伪 try-finally 链（死代码分支，永不执行）
+            jv = self._generate_name("d")
+            return [ast.Try(
+                body=[ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.BinOp(
+                        left=ast.Constant(value=self._rng.randint(1, 500)),
+                        op=ast.BitXor(),
+                        right=ast.Constant(value=self._rng.randint(1, 500)),
+                    ),
+                )],
+                handlers=[ast.ExceptHandler(
+                    type=ast.Name(id="Exception", ctx=ast.Load()), name=None,
+                    body=[ast.Pass()],
+                )],
+                orelse=[],
+                finalbody=[
+                    ast.Assign(
+                        targets=[ast.Name(id=jv, ctx=ast.Store())],
+                        value=ast.Constant(value=0),
+                    ),
+                ],
+            )]
+        else:
+            return [ast.Pass()]
 
     # ==========================================================
-    # 垃圾代码生成（20种模式，修复 WithPass 缺陷）
+    # 垃圾代码生成（30种模式，每个生成器含 2-4 个随机变体）
     # ==========================================================
 
     def _generate_junk_code(self) -> list[ast.stmt]:
-        pattern = self._rng.randint(0, 19)
+        pattern = self._rng.randint(0, 29)
         generators = [
             self._junk_dead_assignment,
             self._junk_fake_loop,
@@ -2813,36 +3925,391 @@ class Obfuscator(ast.NodeTransformer):
             self._junk_ternary_dead,
             self._junk_aug_assign,
             self._junk_star_unpack,
+            self._junk_type_tuple,
+            self._junk_match_dead,
+            self._junk_fstring_dead,
+            self._junk_walrus_dead,
+            self._junk_ann_assign,
+            self._junk_local_class,
+            self._junk_chain_compare,
+            self._junk_bits_chain,
+            self._junk_bytes_ops,
+            self._junk_del_local,
         ]
         return generators[pattern]()
 
-    def _junk_dead_assignment(self) -> list[ast.stmt]:
+    def _junk_type_tuple(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
-        val = self._rng.randint(0, 1000)
-        op = self._rng.choice([ast.BitXor(), ast.Add(), ast.Sub()])
-        rhs = ast.BinOp(
-            left=ast.Constant(value=val),
-            op=op,
-            right=ast.Constant(value=(val ^ self._rng.randint(1, 255)) if isinstance(op, ast.BitXor) else self._rng.randint(0, 1000)),
-        )
+        if self._rng.random() < 0.5:
+            idx = self._rng.randint(0, 2)
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Subscript(
+                        value=ast.Tuple(elts=[
+                            ast.Name(id="int", ctx=ast.Load()),
+                            ast.Name(id="str", ctx=ast.Load()),
+                            ast.Name(id="bytes", ctx=ast.Load()),
+                        ], ctx=ast.Load()),
+                        slice=ast.Constant(value=idx),
+                        ctx=ast.Load(),
+                    ),
+                ),
+            ]
+        # 8 内建类型元组 + 负下标
+        names = ["int", "str", "bytes", "float", "list", "dict", "set", "tuple"]
+        idx = self._rng.randint(-len(names), len(names) - 1)
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=rhs,
+                value=ast.Subscript(
+                    value=ast.Tuple(elts=[ast.Name(id=n, ctx=ast.Load()) for n in names],
+                                    ctx=ast.Load()),
+                    slice=ast.Constant(value=idx),
+                    ctx=ast.Load(),
+                ),
+            ),
+        ]
+
+    def _junk_match_dead(self) -> list[ast.stmt]:
+        jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                           value=ast.Constant(value=self._rng.randint(0, 9))),
+                ast.Match(
+                    subject=ast.Name(id=jv, ctx=ast.Load()),
+                    cases=[ast.match_case(
+                        pattern=ast.MatchAs(pattern=None, name=None),
+                        guard=None, body=[ast.Pass()],
+                    )],
+                ),
+            ]
+        if variant == 1:
+            # 字符串主题 + 字面量分支 + 通配兜底
+            words = ["alpha", "beta", "gamma"]
+            hit = self._rng.choice(words)
+            return [
+                ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                           value=ast.Constant(value=self._rng.choice(words))),
+                ast.Match(
+                    subject=ast.Name(id=jv, ctx=ast.Load()),
+                    cases=[
+                        ast.match_case(pattern=ast.MatchValue(value=ast.Constant(value=w)),
+                                       guard=None, body=[ast.Pass()])
+                        for w in words[: self._rng.randint(1, len(words))]
+                    ] + [ast.match_case(pattern=ast.MatchAs(pattern=None, name=None),
+                                        guard=None, body=[ast.Pass()])],
+                ),
+            ]
+        # 恒假 guard + 通配兜底
+        a = self._rng.randint(1, 99)
+        return [
+            ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                       value=ast.Constant(value=a)),
+            ast.Match(
+                subject=ast.Name(id=jv, ctx=ast.Load()),
+                cases=[
+                    ast.match_case(
+                        pattern=ast.MatchValue(value=ast.Constant(value=a)),
+                        guard=ast.Compare(left=ast.Name(id=jv, ctx=ast.Load()),
+                                          ops=[ast.Gt()],
+                                          comparators=[ast.Constant(value=a + 100)]),
+                        body=[ast.Pass()],
+                    ),
+                    ast.match_case(pattern=ast.MatchAs(pattern=None, name=None),
+                                   guard=None, body=[ast.Pass()]),
+                ],
+            ),
+        ]
+
+    def _junk_fstring_dead(self) -> list[ast.stmt]:
+        jv = self._generate_name("j")
+        a = self._rng.randint(0, 99)
+        b = self._rng.randint(0, 99)
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.JoinedStr(values=[
+                        ast.Constant(value="j-"),
+                        ast.FormattedValue(value=ast.Constant(value=a), conversion=-1, format_spec=None),
+                        ast.Constant(value="-"),
+                        ast.FormattedValue(value=ast.Constant(value=b), conversion=-1, format_spec=None),
+                    ]),
+                ),
+            ]
+        if variant == 1:
+            # 带格式说明符：{a:.2f} 与 {b:>4}
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.JoinedStr(values=[
+                        ast.FormattedValue(
+                            value=ast.Constant(value=a / 100), conversion=-1,
+                            format_spec=ast.JoinedStr(values=[ast.Constant(value=".2f")]),
+                        ),
+                        ast.Constant(value="|"),
+                        ast.FormattedValue(
+                            value=ast.Constant(value=b), conversion=-1,
+                            format_spec=ast.JoinedStr(values=[ast.Constant(value=">4")]),
+                        ),
+                    ]),
+                ),
+            ]
+        # conversion !r + 宽度
+        return [
+            ast.Assign(
+                targets=[ast.Name(id=jv, ctx=ast.Store())],
+                value=ast.JoinedStr(values=[
+                    ast.FormattedValue(value=ast.Constant(value=a), conversion=114, format_spec=None),
+                    ast.Constant(value="|"),
+                    ast.FormattedValue(
+                        value=ast.Constant(value=b), conversion=-1,
+                        format_spec=ast.JoinedStr(values=[ast.Constant(value=">4")]),
+                    ),
+                ]),
+            ),
+        ]
+
+    def _junk_walrus_dead(self) -> list[ast.stmt]:
+        """海象表达式赋值（NamedExpr）。"""
+        jv = self._generate_name("j")
+        jv2 = self._generate_name("j")
+        a = self._rng.randint(1, 999)
+        return [
+            ast.Assign(
+                targets=[ast.Name(id=jv2, ctx=ast.Store())],
+                value=ast.BinOp(
+                    left=ast.NamedExpr(
+                        target=ast.Name(id=jv, ctx=ast.Store()),
+                        value=ast.BinOp(left=ast.Constant(value=a), op=ast.Mult(),
+                                        right=ast.Constant(value=0)),
+                    ),
+                    op=ast.Add(), right=ast.Constant(value=0),
+                ),
+            ),
+        ]
+
+    def _junk_ann_assign(self) -> list[ast.stmt]:
+        """带注解的死赋值（AnnAssign）。"""
+        jv = self._generate_name("j")
+        ann = self._rng.choice(["int", "str", "float", "bytes", "list"])
+        a = self._rng.randint(1, 999)
+        value: ast.expr
+        if ann == "str":
+            value = ast.Constant(value="j" * self._rng.randint(1, 4))
+        elif ann == "bytes":
+            value = ast.Constant(value=bytes([self._rng.randint(0, 255)]))
+        elif ann == "list":
+            value = ast.List(elts=[ast.Constant(value=a)], ctx=ast.Load())
+        else:
+            value = ast.Constant(value=a if ann == "int" else float(a))
+        return [
+            ast.AnnAssign(
+                target=ast.Name(id=jv, ctx=ast.Store()),
+                annotation=ast.Name(id=ann, ctx=ast.Load()),
+                value=value,
+                simple=1,
+            ),
+        ]
+
+    def _junk_local_class(self) -> list[ast.stmt]:
+        """局部伪类定义（仅类属性与空方法，无自引用，可安全执行）。"""
+        cname = self._generate_name("c")
+        a1 = self._rng.randint(1, 999)
+        attrs = [
+            ast.Assign(targets=[ast.Name(id=self._generate_name("k"), ctx=ast.Store())],
+                       value=ast.Constant(value=a1)),
+        ]
+        if self._rng.random() < 0.5:
+            attrs.append(ast.Assign(
+                targets=[ast.Name(id=self._generate_name("k"), ctx=ast.Store())],
+                value=ast.Constant(value=self._rng.choice([None, True, False, "s", 3.5])),
+            ))
+        return [ast.ClassDef(
+            name=cname,
+            bases=[],
+            keywords=[],
+            body=attrs + [ast.FunctionDef(
+                name=self._generate_name("m"),
+                args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="self")], kwonlyargs=[],
+                                   kw_defaults=[], defaults=[]),
+                body=[ast.Return(value=ast.Constant(value=None))],
+                decorator_list=[], returns=None,
+            )],
+            decorator_list=[],
+            type_params=[],
+        )]
+
+    def _junk_chain_compare(self) -> list[ast.stmt]:
+        """链式比较死值（恒 False）。"""
+        jv = self._generate_name("j")
+        a = self._rng.randint(1, 100)
+        b = a + self._rng.randint(1, 100)
+        c = b + self._rng.randint(1, 100)
+        return [
+            ast.Assign(
+                targets=[ast.Name(id=jv, ctx=ast.Store())],
+                value=ast.Compare(
+                    left=ast.Constant(value=a),
+                    ops=[self._rng.choice([ast.Lt(), ast.LtE()]),
+                         self._rng.choice([ast.Lt(), ast.LtE()])],
+                    comparators=[ast.Constant(value=b), ast.Constant(value=c)],
+                ),
+            ),
+        ]
+
+    def _junk_bits_chain(self) -> list[ast.stmt]:
+        """位运算恒等链：(a << k) >> k ^ a & a | 0 等组合。"""
+        jv = self._generate_name("j")
+        a = self._rng.randint(1, 1 << 20)
+        k = self._rng.randint(1, 6)
+        return [
+            ast.Assign(
+                targets=[ast.Name(id=jv, ctx=ast.Store())],
+                value=ast.BinOp(
+                    left=ast.BinOp(
+                        left=ast.BinOp(
+                            left=ast.BinOp(
+                                left=ast.Constant(value=a), op=ast.LShift(),
+                                right=ast.Constant(value=k)),
+                            op=ast.RShift(), right=ast.Constant(value=k)),
+                        op=ast.BitXor(), right=ast.BinOp(
+                            left=ast.Constant(value=a), op=ast.BitAnd(),
+                            right=ast.Constant(value=a))),
+                    op=ast.BitOr(), right=ast.Constant(value=0),
+                ),
+            ),
+        ]
+
+    def _junk_bytes_ops(self) -> list[ast.stmt]:
+        """bytes/bytearray 运算。"""
+        jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            raw = bytes(self._rng.randint(32, 126) for _ in range(self._rng.randint(2, 6)))
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Call(func=ast.Attribute(
+                        value=ast.Constant(value=raw), attr="hex", ctx=ast.Load()),
+                        args=[], keywords=[]),
+                ),
+            ]
+        if variant == 1:
+            k = self._rng.randint(1, 6)
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Subscript(
+                        value=ast.Call(func=ast.Name(id="bytearray", ctx=ast.Load()),
+                                       args=[ast.Call(func=ast.Name(id="range", ctx=ast.Load()),
+                                                      args=[ast.Constant(value=k + 2)], keywords=[])],
+                                       keywords=[]),
+                        slice=ast.Slice(lower=None, upper=ast.Constant(value=k), step=None),
+                        ctx=ast.Load(),
+                    ),
+                ),
+            ]
+        raw = bytes(self._rng.randint(32, 126) for _ in range(4))
+        pad = self._rng.randint(6, 12)
+        return [
+            ast.Assign(
+                targets=[ast.Name(id=jv, ctx=ast.Store())],
+                value=ast.Call(func=ast.Attribute(
+                    value=ast.Constant(value=raw), attr="center", ctx=ast.Load()),
+                    args=[ast.Constant(value=pad), ast.Constant(value=b".")], keywords=[]),
+            ),
+        ]
+
+    def _junk_del_local(self) -> list[ast.stmt]:
+        """赋值后立即删除的死变量。"""
+        jv = self._generate_name("j")
+        return [
+            ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                       value=ast.Constant(value=self._rng.randint(0, 9999))),
+            ast.Delete(targets=[ast.Name(id=jv, ctx=ast.Del())]),
+        ]
+
+    def _junk_dead_assignment(self) -> list[ast.stmt]:
+        jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            val = self._rng.randint(0, 1000)
+            op = self._rng.choice([ast.BitXor(), ast.Add(), ast.Sub()])
+            rhs = ast.BinOp(
+                left=ast.Constant(value=val),
+                op=op,
+                right=ast.Constant(value=(val ^ self._rng.randint(1, 255)) if isinstance(op, ast.BitXor) else self._rng.randint(0, 1000)),
+            )
+            return [ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())], value=rhs)]
+        if variant == 1:
+            # 三层运算链，结果恒为 0 但结构随机
+            import copy as _copy
+            a = self._rng.randint(1, 500)
+            node: ast.expr = ast.Constant(value=a)
+            for _ in range(self._rng.randint(2, 3)):
+                op = self._rng.choice([ast.BitAnd(), ast.BitOr(), ast.BitXor(), ast.Add()])
+                if isinstance(op, ast.Add):
+                    node = ast.BinOp(left=node, op=op, right=ast.Constant(value=self._rng.randint(1, 99)))
+                else:
+                    node = ast.BinOp(left=node, op=op, right=_copy.deepcopy(node))
+            return [ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())], value=node)]
+        # 多目标赋值：jv1 = jv2 = 表达式
+        jv2 = self._generate_name("j")
+        val = self._rng.randint(1, 9999)
+        return [
+            ast.Assign(
+                targets=[ast.Name(id=jv, ctx=ast.Store()), ast.Name(id=jv2, ctx=ast.Store())],
+                value=ast.BinOp(left=ast.Constant(value=val), op=ast.Add(), right=ast.Constant(value=0)),
             ),
         ]
 
     def _junk_fake_loop(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.For(
+                    target=ast.Name(id=jv, ctx=ast.Store()),
+                    iter=ast.Call(func=ast.Name(id="range", ctx=ast.Load()),
+                                  args=[ast.Constant(value=0)], keywords=[]),
+                    body=[ast.Pass()],
+                    orelse=[],
+                    type_comment=None,
+                ),
+            ]
+        if variant == 1:
+            # 小循环体（0-2 次）：循环内自增，保证终止且无副作用
+            return [
+                ast.For(
+                    target=ast.Name(id=jv, ctx=ast.Store()),
+                    iter=ast.Call(func=ast.Name(id="range", ctx=ast.Load()),
+                                  args=[ast.Constant(value=self._rng.randint(1, 2))], keywords=[]),
+                    body=[ast.AugAssign(
+                        target=ast.Name(id=jv, ctx=ast.Store()),
+                        op=ast.Add(), value=ast.Constant(value=self._rng.randint(1, 9)),
+                    )],
+                    orelse=[],
+                    type_comment=None,
+                ),
+            ]
+        # 双层嵌套空循环（外层 range(0)，内层永不进入）
+        inner = self._generate_name("j")
         return [
             ast.For(
                 target=ast.Name(id=jv, ctx=ast.Store()),
-                iter=ast.Call(
-                    func=ast.Name(id="range", ctx=ast.Load()),
-                    args=[ast.Constant(value=0)],
-                    keywords=[],
-                ),
-                body=[ast.Pass()],
+                iter=ast.Call(func=ast.Name(id="range", ctx=ast.Load()),
+                              args=[ast.Constant(value=0)], keywords=[]),
+                body=[ast.For(
+                    target=ast.Name(id=inner, ctx=ast.Store()),
+                    iter=ast.Call(func=ast.Name(id="range", ctx=ast.Load()),
+                                  args=[ast.Constant(value=self._rng.randint(1, 5))], keywords=[]),
+                    body=[ast.Pass()], orelse=[], type_comment=None,
+                )],
                 orelse=[],
                 type_comment=None,
             ),
@@ -2850,60 +4317,158 @@ class Obfuscator(ast.NodeTransformer):
 
     def _junk_fake_conditional(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
         a = self._rng.randint(1, 1000)
         b = a + self._rng.randint(1, 100)
+        if variant == 0:
+            return [
+                ast.If(
+                    test=ast.Compare(left=ast.Constant(value=a), ops=[ast.Gt()],
+                                     comparators=[ast.Constant(value=b)]),
+                    body=[ast.Pass()],
+                    orelse=[ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                                       value=ast.Constant(value=0))],
+                ),
+            ]
+        if variant == 1:
+            # 三级 elif 链，全部走不到真分支
+            c = b + self._rng.randint(1, 100)
+            d = c + self._rng.randint(1, 100)
+            return [
+                ast.If(
+                    test=ast.Compare(left=ast.Constant(value=a), ops=[ast.GtE()],
+                                     comparators=[ast.Constant(value=d)]),
+                    body=[ast.Pass()],
+                    orelse=[ast.If(
+                        test=ast.Compare(left=ast.Constant(value=a), ops=[ast.GtE()],
+                                         comparators=[ast.Constant(value=c)]),
+                        body=[ast.Pass()],
+                        orelse=[ast.If(
+                            test=ast.Compare(left=ast.Constant(value=a), ops=[ast.GtE()],
+                                             comparators=[ast.Constant(value=b)]),
+                            body=[ast.Pass()],
+                            orelse=[ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                                               value=ast.Constant(value=a))],
+                        )],
+                    )],
+                ),
+            ]
+        # 嵌套假条件：外层永真恒等式 + 内层永假比较
         return [
             ast.If(
-                test=ast.Compare(
-                    left=ast.Constant(value=a),
-                    ops=[ast.Gt()],
-                    comparators=[ast.Constant(value=b)],
-                ),
-                body=[ast.Pass()],
-                orelse=[
-                    ast.Assign(
-                        targets=[ast.Name(id=jv, ctx=ast.Store())],
-                        value=ast.Constant(value=0),
-                    ),
-                ],
+                test=ast.Compare(left=ast.Constant(value=a), ops=[ast.Gt()],
+                                 comparators=[ast.Constant(value=0)]),
+                body=[ast.If(
+                    test=ast.Compare(left=ast.Constant(value=a), ops=[ast.Gt()],
+                                     comparators=[ast.Constant(value=b)]),
+                    body=[ast.Pass()],
+                    orelse=[ast.Pass()],
+                )],
+                orelse=[ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                                   value=ast.Constant(value=0))],
             ),
         ]
 
     def _junk_try_except(self) -> list[ast.stmt]:
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Try(
+                    body=[ast.Pass()],
+                    handlers=[ast.ExceptHandler(
+                        type=ast.Name(id="Exception", ctx=ast.Load()),
+                        name=None, body=[ast.Pass()],
+                    )],
+                    orelse=[], finalbody=[],
+                ),
+            ]
+        if variant == 1:
+            # 双异常处理器
+            return [
+                ast.Try(
+                    body=[ast.Pass()],
+                    handlers=[
+                        ast.ExceptHandler(type=ast.Name(id="ValueError", ctx=ast.Load()),
+                                          name=None, body=[ast.Pass()]),
+                        ast.ExceptHandler(type=ast.Name(id="TypeError", ctx=ast.Load()),
+                                          name=None, body=[ast.Pass()]),
+                    ],
+                    orelse=[], finalbody=[],
+                ),
+            ]
+        # except + else + finally 完整形态
+        jv = self._generate_name("j")
         return [
             ast.Try(
-                body=[ast.Pass()],
-                handlers=[
-                    ast.ExceptHandler(
-                        type=ast.Name(id="Exception", ctx=ast.Load()),
-                        name=None,
-                        body=[ast.Pass()],
-                    )
-                ],
-                orelse=[],
-                finalbody=[],
+                body=[ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                                 value=ast.Constant(value=1))],
+                handlers=[ast.ExceptHandler(
+                    type=ast.Name(id="Exception", ctx=ast.Load()),
+                    name=None, body=[ast.Pass()],
+                )],
+                orelse=[ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                                   value=ast.BinOp(left=ast.Name(id=jv, ctx=ast.Load()),
+                                                   op=ast.Add(), right=ast.Constant(value=1)))],
+                finalbody=[ast.Pass()],
             ),
         ]
 
     def _junk_lambda_dead(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Lambda(
+                        args=ast.arguments(
+                            posonlyargs=[], args=[ast.arg(arg="x")], kwonlyargs=[],
+                            kw_defaults=[], defaults=[], vararg=None, kwarg=None,
+                        ),
+                        body=ast.BinOp(
+                            left=ast.Name(id="x", ctx=ast.Load()),
+                            op=ast.Sub(),
+                            right=ast.Name(id="x", ctx=ast.Load()),
+                        ),
+                    ),
+                ),
+            ]
+        if variant == 1:
+            # 带默认值参数：x*x - x 或 x + 0 恒等链
+            body = self._rng.choice([
+                ast.BinOp(left=ast.BinOp(left=ast.Name(id="x", ctx=ast.Load()), op=ast.Mult(),
+                                         right=ast.Name(id="x", ctx=ast.Load())),
+                          op=ast.Sub(), right=ast.Name(id="x", ctx=ast.Load())),
+                ast.BinOp(left=ast.Name(id="x", ctx=ast.Load()), op=ast.Add(),
+                          right=ast.Constant(value=0)),
+            ])
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Lambda(
+                        args=ast.arguments(
+                            posonlyargs=[], args=[ast.arg(arg="x")], kwonlyargs=[],
+                            kw_defaults=[], defaults=[ast.Constant(value=self._rng.randint(1, 99))],
+                            vararg=None, kwarg=None,
+                        ),
+                        body=body,
+                    ),
+                ),
+            ]
+        # 双参数条件体：x if x == y else y
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
                 value=ast.Lambda(
                     args=ast.arguments(
-                        posonlyargs=[],
-                        args=[ast.arg(arg="x")],
-                        kwonlyargs=[],
-                        kw_defaults=[],
-                        defaults=[],
-                        vararg=None,
-                        kwarg=None,
+                        posonlyargs=[], args=[ast.arg(arg="x"), ast.arg(arg="y")], kwonlyargs=[],
+                        kw_defaults=[], defaults=[], vararg=None, kwarg=None,
                     ),
-                    body=ast.BinOp(
-                        left=ast.Name(id="x", ctx=ast.Load()),
-                        op=ast.Sub(),
-                        right=ast.Name(id="x", ctx=ast.Load()),
+                    body=ast.IfExp(
+                        test=ast.Compare(left=ast.Name(id="x", ctx=ast.Load()), ops=[ast.Eq()],
+                                         comparators=[ast.Name(id="y", ctx=ast.Load())]),
+                        body=ast.Name(id="x", ctx=ast.Load()),
+                        orelse=ast.Name(id="y", ctx=ast.Load()),
                     ),
                 ),
             ),
@@ -2911,57 +4476,131 @@ class Obfuscator(ast.NodeTransformer):
 
     def _junk_context_null(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Try(
+                    body=[ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                                     value=ast.Constant(value=None)), ast.Pass()],
+                    handlers=[], orelse=[], finalbody=[ast.Pass()],
+                ),
+            ]
+        if variant == 1:
+            # contextlib.nullcontext 版本（无文件句柄）
+            return [
+                ast.With(
+                    items=[ast.withitem(
+                        context_expr=ast.Call(
+                            func=ast.Attribute(
+                                value=ast.Call(func=ast.Name(id="__import__", ctx=ast.Load()),
+                                               args=[ast.Constant(value="contextlib")], keywords=[]),
+                                attr="nullcontext", ctx=ast.Load(),
+                            ),
+                            args=[], keywords=[],
+                        ),
+                        optional_vars=ast.Name(id=jv, ctx=ast.Store()),
+                    )],
+                    body=[ast.Pass()], type_comment=None,
+                ),
+            ]
+        # try/finally 中赋值
         return [
             ast.Try(
-                body=[
-                    ast.Assign(
-                        targets=[ast.Name(id=jv, ctx=ast.Store())],
-                        value=ast.Constant(value=None),
-                    ),
-                    ast.Pass(),
-                ],
-                handlers=[],
-                orelse=[],
-                finalbody=[ast.Pass()],
+                body=[ast.Pass()], handlers=[], orelse=[],
+                finalbody=[ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                                      value=ast.Constant(value=self._rng.randint(0, 99)))],
             ),
         ]
 
     def _junk_assert_dead(self) -> list[ast.stmt]:
-        return [
-            ast.Assert(
-                test=ast.Constant(value=True),
-                msg=None,
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [ast.Assert(test=ast.Constant(value=True), msg=None)]
+        if variant == 1:
+            a = self._rng.randint(1, 999)
+            return [ast.Assert(
+                test=ast.Compare(
+                    left=ast.BinOp(left=ast.Constant(value=a), op=ast.Mult(),
+                                   right=ast.Constant(value=1)),
+                    ops=[ast.Eq()], comparators=[ast.Constant(value=a)],
+                ),
+                msg=ast.Constant(value="invariant"),
+            )]
+        a = self._rng.randint(1, 500)
+        return [ast.Assert(
+            test=ast.Compare(
+                left=ast.Constant(value=a), ops=[ast.Lt(), ast.Lt()],
+                comparators=[ast.Constant(value=a + self._rng.randint(1, 50)),
+                             ast.Constant(value=a + self._rng.randint(51, 200))],
             ),
-        ]
+            msg=None,
+        )]
 
     def _junk_nested_lambda(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Lambda(
+                        args=ast.arguments(
+                            posonlyargs=[], args=[ast.arg(arg="x"), ast.arg(arg="y")], kwonlyargs=[],
+                            kw_defaults=[], defaults=[], vararg=None, kwarg=None,
+                        ),
+                        body=ast.BinOp(
+                            left=ast.BinOp(left=ast.Name(id="x", ctx=ast.Load()), op=ast.Add(),
+                                           right=ast.Name(id="y", ctx=ast.Load())),
+                            op=ast.Sub(),
+                            right=ast.BinOp(left=ast.Name(id="x", ctx=ast.Load()), op=ast.Add(),
+                                            right=ast.Name(id="y", ctx=ast.Load())),
+                        ),
+                    ),
+                ),
+            ]
+        if variant == 1:
+            # 三层嵌套 lambda
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Lambda(
+                        args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="x")], kwonlyargs=[],
+                                           kw_defaults=[], defaults=[], vararg=None, kwarg=None),
+                        body=ast.Lambda(
+                            args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="y")], kwonlyargs=[],
+                                               kw_defaults=[], defaults=[], vararg=None, kwarg=None),
+                            body=ast.Lambda(
+                                args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="z")], kwonlyargs=[],
+                                                   kw_defaults=[], defaults=[], vararg=None, kwarg=None),
+                                body=ast.BinOp(
+                                    left=ast.BinOp(left=ast.Name(id="x", ctx=ast.Load()), op=ast.BitXor(),
+                                                   right=ast.Name(id="x", ctx=ast.Load())),
+                                    op=ast.BitOr(),
+                                    right=ast.Name(id="z", ctx=ast.Load()),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ]
+        # 立即调用的嵌套 lambda
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=ast.Lambda(
-                    args=ast.arguments(
-                        posonlyargs=[],
-                        args=[ast.arg(arg="x"), ast.arg(arg="y")],
-                        kwonlyargs=[],
-                        kw_defaults=[],
-                        defaults=[],
-                        vararg=None,
-                        kwarg=None,
-                    ),
-                    body=ast.BinOp(
-                        left=ast.BinOp(
-                            left=ast.Name(id="x", ctx=ast.Load()),
-                            op=ast.Add(),
-                            right=ast.Name(id="y", ctx=ast.Load()),
-                        ),
-                        op=ast.Sub(),
-                        right=ast.BinOp(
-                            left=ast.Name(id="x", ctx=ast.Load()),
-                            op=ast.Add(),
-                            right=ast.Name(id="y", ctx=ast.Load()),
+                value=ast.Call(
+                    func=ast.Lambda(
+                        args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="x")], kwonlyargs=[],
+                                           kw_defaults=[], defaults=[], vararg=None, kwarg=None),
+                        body=ast.Lambda(
+                            args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="y")], kwonlyargs=[],
+                                               kw_defaults=[], defaults=[ast.Name(id="x", ctx=ast.Load())],
+                                               vararg=None, kwarg=None),
+                            body=ast.BinOp(left=ast.Name(id="y", ctx=ast.Load()), op=ast.Sub(),
+                                           right=ast.Constant(value=0)),
                         ),
                     ),
+                    args=[ast.Constant(value=self._rng.randint(1, 999))],
+                    keywords=[],
                 ),
             ),
         ]
@@ -2970,58 +4609,131 @@ class Obfuscator(ast.NodeTransformer):
         jv = self._generate_name("j")
         k1 = self._rng.randint(100, 999)
         k2 = self._rng.randint(100, 999)
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Dict(
+                        keys=[ast.Constant(value=k1), ast.Constant(value=k2)],
+                        values=[
+                            ast.BinOp(left=ast.Constant(value=k1), op=ast.Mult(),
+                                      right=ast.Constant(value=0)),
+                            ast.BinOp(left=ast.Constant(value=k2), op=ast.BitXor(),
+                                      right=ast.Constant(value=k2)),
+                        ],
+                    ),
+                ),
+            ]
+        if variant == 1:
+            # 嵌套字典
+            inner_k = self._rng.randint(10, 99)
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Dict(
+                        keys=[ast.Constant(value=k1), ast.Constant(value=k2)],
+                        values=[
+                            ast.Dict(keys=[ast.Constant(value=inner_k)],
+                                     values=[ast.Constant(value=0)]),
+                            ast.Dict(keys=[], values=[]),
+                        ],
+                    ),
+                ),
+            ]
+        # .get 链式取值
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=ast.Dict(
-                    keys=[ast.Constant(value=k1), ast.Constant(value=k2)],
-                    values=[
-                        ast.BinOp(
-                            left=ast.Constant(value=k1),
-                            op=ast.Mult(),
-                            right=ast.Constant(value=0),
-                        ),
-                        ast.BinOp(
-                            left=ast.Constant(value=k2),
-                            op=ast.BitXor(),
-                            right=ast.Constant(value=k2),
-                        ),
-                    ],
+                value=ast.Call(
+                    func=ast.Attribute(
+                        value=ast.Dict(keys=[ast.Constant(value=str(k1))],
+                                       values=[ast.Constant(value=0)]),
+                        attr="get", ctx=ast.Load(),
+                    ),
+                    args=[ast.Constant(value=str(k2)),
+                          ast.Constant(value=self._rng.randint(0, 9))],
+                    keywords=[],
                 ),
             ),
         ]
 
     def _junk_set_operation(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
-        val = self._rng.randint(1, 100)
+        v1 = self._rng.randint(1, 100)
+        v2 = self._rng.randint(101, 200)
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Call(
+                        func=ast.Attribute(value=ast.Set(elts=[ast.Constant(value=v1)]),
+                                           attr="copy", ctx=ast.Load()),
+                        args=[], keywords=[],
+                    ),
+                ),
+            ]
+        if variant == 1:
+            # 并集 / 差集 / 对称差随机
+            op = self._rng.choice(["union", "difference", "symmetric_difference"])
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Call(
+                        func=ast.Attribute(value=ast.Set(elts=[ast.Constant(value=v1)]),
+                                           attr=op, ctx=ast.Load()),
+                        args=[ast.Set(elts=[ast.Constant(value=v2)])],
+                        keywords=[],
+                    ),
+                ),
+            ]
+        # 子集判定结果
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=ast.Call(
-                    func=ast.Attribute(
-                        value=ast.Set(elts=[ast.Constant(value=val)]),
-                        attr="copy",
-                        ctx=ast.Load(),
-                    ),
-                    args=[],
-                    keywords=[],
+                value=ast.Compare(
+                    left=ast.Set(elts=[ast.Constant(value=v1)]),
+                    ops=[ast.LtE()],
+                    comparators=[ast.Set(elts=[ast.Constant(value=v1), ast.Constant(value=v2)])],
                 ),
             ),
         ]
 
     def _junk_string_concat(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
-        parts = [chr(self._rng.randint(65, 90)) for _ in range(3)]
-        key = self._rng.randint(32, 127)
-        s = "".join(parts)
-        data = s.encode("utf-8")
-        xored = bytes(b ^ key for b in data)
-        b64 = base64.b64encode(xored).decode()
+        parts = [chr(self._rng.randint(65, 90)) for _ in range(self._rng.randint(3, 6))]
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            key = self._rng.randint(32, 127)
+            data = "".join(parts).encode("utf-8")
+            xored = bytes(b ^ key for b in data)
+            b64 = base64.b64encode(xored).decode()
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=self._parse_expr(
+                        f"bytes(b^{key} for b in __import__('base64').b64decode({repr(b64)})).decode()"
+                    ),
+                ),
+            ]
+        if variant == 1:
+            # hex 解码
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=self._parse_expr(
+                        f"bytes.fromhex({''.join(parts).encode().hex()!r}).decode()"
+                    ),
+                ),
+            ]
+        # 反转 + b64
+        b64 = base64.b64encode("".join(parts)[::-1].encode("utf-8")).decode()
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
                 value=self._parse_expr(
-                    f"bytes(b^{key} for b in __import__('base64').b64decode({repr(b64)})).decode()"
+                    f"__import__('base64').b64decode({b64!r}).decode()[::-1]"
                 ),
             ),
         ]
@@ -3029,22 +4741,57 @@ class Obfuscator(ast.NodeTransformer):
     def _junk_math_chain(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
         a = self._rng.randint(1, 100)
+        variant = self._rng.randrange(4)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.BinOp(
+                        left=ast.BinOp(
+                            left=ast.BinOp(left=ast.Constant(value=a), op=ast.Add(),
+                                           right=ast.Constant(value=0)),
+                            op=ast.Sub(), right=ast.Constant(value=0),
+                        ),
+                        op=ast.Mult(), right=ast.Constant(value=0),
+                    ),
+                ),
+            ]
+        if variant == 1:
+            # 位移往返 (a << k) >> k == a
+            k = self._rng.randint(1, 6)
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.BinOp(
+                        left=ast.BinOp(left=ast.Constant(value=a), op=ast.LShift(),
+                                       right=ast.Constant(value=k)),
+                        op=ast.RShift(), right=ast.Constant(value=k),
+                    ),
+                ),
+            ]
+        if variant == 2:
+            # abs/min 恒等链
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.BinOp(
+                        left=ast.Call(func=ast.Name(id="abs", ctx=ast.Load()),
+                                      args=[ast.UnaryOp(op=ast.USub(),
+                                                        operand=ast.Constant(value=a))], keywords=[]),
+                        op=ast.Sub(),
+                        right=ast.Call(func=ast.Name(id="min", ctx=ast.Load()),
+                                       args=[ast.List(elts=[ast.Constant(value=a)])], keywords=[]),
+                    ),
+                ),
+            ]
+        # int(str(a)) 往返
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=ast.BinOp(
-                    left=ast.BinOp(
-                        left=ast.BinOp(
-                            left=ast.Constant(value=a),
-                            op=ast.Add(),
-                            right=ast.Constant(value=0),
-                        ),
-                        op=ast.Sub(),
-                        right=ast.Constant(value=0),
-                    ),
-                    op=ast.Mult(),
-                    right=ast.Constant(value=0),
-                ),
+                value=ast.Call(func=ast.Name(id="int", ctx=ast.Load()),
+                               args=[ast.Call(func=ast.Name(id="str", ctx=ast.Load()),
+                                              args=[ast.Constant(value=a)], keywords=[])],
+                               keywords=[]),
             ),
         ]
 
@@ -3053,128 +4800,313 @@ class Obfuscator(ast.NodeTransformer):
         jv2 = self._generate_name("j")
         val1 = self._rng.randint(1, 100)
         val2 = self._rng.randint(1, 100)
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Tuple(elts=[ast.Name(id=jv1, ctx=ast.Store()), ast.Name(id=jv2, ctx=ast.Store())], ctx=ast.Store())],
+                    value=ast.Tuple(elts=[ast.Constant(value=val1), ast.Constant(value=val2)], ctx=ast.Load()),
+                ),
+            ]
+        if variant == 1:
+            # 嵌套解包 ((a, b), c)
+            jv3 = self._generate_name("j")
+            return [
+                ast.Assign(
+                    targets=[ast.Tuple(elts=[
+                        ast.Tuple(elts=[ast.Name(id=jv1, ctx=ast.Store()), ast.Name(id=jv2, ctx=ast.Store())], ctx=ast.Store()),
+                        ast.Name(id=jv3, ctx=ast.Store()),
+                    ], ctx=ast.Store())],
+                    value=ast.Tuple(elts=[
+                        ast.Tuple(elts=[ast.Constant(value=val1), ast.Constant(value=val2)], ctx=ast.Load()),
+                        ast.Constant(value=self._rng.randint(1, 100)),
+                    ], ctx=ast.Load()),
+                ),
+            ]
+        # 初始化后交换
         return [
             ast.Assign(
                 targets=[ast.Tuple(elts=[ast.Name(id=jv1, ctx=ast.Store()), ast.Name(id=jv2, ctx=ast.Store())], ctx=ast.Store())],
                 value=ast.Tuple(elts=[ast.Constant(value=val1), ast.Constant(value=val2)], ctx=ast.Load()),
             ),
+            ast.Assign(
+                targets=[ast.Tuple(elts=[ast.Name(id=jv1, ctx=ast.Store()), ast.Name(id=jv2, ctx=ast.Store())], ctx=ast.Store())],
+                value=ast.Tuple(elts=[ast.Name(id=jv2, ctx=ast.Load()), ast.Name(id=jv1, ctx=ast.Load())], ctx=ast.Load()),
+            ),
         ]
 
     def _junk_list_slice(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
-        return [
-            ast.Assign(
-                targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=ast.Subscript(
-                    value=ast.List(elts=[], ctx=ast.Load()),
-                    slice=ast.Slice(lower=None, upper=None, step=None),
-                    ctx=ast.Load(),
+        variant = self._rng.randrange(4)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Subscript(
+                        value=ast.List(elts=[], ctx=ast.Load()),
+                        slice=ast.Slice(lower=None, upper=None, step=None),
+                        ctx=ast.Load(),
+                    ),
                 ),
+            ]
+        if variant == 1:
+            # 字面量列表的有界切片
+            elts = [ast.Constant(value=self._rng.randint(1, 99)) for _ in range(self._rng.randint(3, 6))]
+            upper = self._rng.randint(2, len(elts))
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Subscript(
+                        value=ast.List(elts=elts, ctx=ast.Load()),
+                        slice=ast.Slice(lower=ast.Constant(value=1), upper=ast.Constant(value=upper), step=None),
+                        ctx=ast.Load(),
+                    ),
+                ),
+            ]
+        if variant == 2:
+            # 负步长切片
+            elts = [ast.Constant(value=self._rng.randint(1, 99)) for _ in range(4)]
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.Subscript(
+                        value=ast.List(elts=elts, ctx=ast.Load()),
+                        slice=ast.Slice(lower=None, upper=None, step=ast.Constant(value=-1)),
+                        ctx=ast.Load(),
+                    ),
+                ),
+            ]
+        # 新列表的切片赋值（局部无副作用）
+        elts = [ast.Constant(value=self._rng.randint(1, 99)) for _ in range(4)]
+        return [
+            ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                       value=ast.List(elts=elts, ctx=ast.Load())),
+            ast.Assign(
+                targets=[ast.Subscript(
+                    value=ast.Name(id=jv, ctx=ast.Load()),
+                    slice=ast.Slice(lower=ast.Constant(value=1), upper=ast.Constant(value=2), step=None),
+                    ctx=ast.Store(),
+                )],
+                value=ast.List(elts=[ast.Constant(value=self._rng.randint(1, 99))], ctx=ast.Load()),
             ),
         ]
 
     def _junk_while_false(self) -> list[ast.stmt]:
+        variant = self._rng.randrange(3)
+        tests = [
+            ast.Constant(value=False),
+            ast.Constant(value=0),
+            # not [1] 恒假（避免 "is" 与字面量比较触发 SyntaxWarning）
+            ast.UnaryOp(op=ast.Not(), operand=ast.List(elts=[ast.Constant(value=1)], ctx=ast.Load())),
+        ]
         return [
-            ast.While(
-                test=ast.Constant(value=False),
-                body=[ast.Pass()],
-                orelse=[],
-            ),
+            ast.While(test=tests[variant], body=[ast.Pass()], orelse=[]),
         ]
 
     def _junk_with_pass(self) -> list[ast.stmt]:
-        """修复：使用跨平台的 os.devnull 作为上下文管理器"""
+        """跨平台的上下文管理器（os.devnull / contextlib.nullcontext）"""
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        devnull = ast.Call(
+            func=ast.Name(id="open", ctx=ast.Load()),
+            args=[ast.Attribute(
+                value=ast.Call(func=ast.Name(id="__import__", ctx=ast.Load()),
+                               args=[ast.Constant(value="os")], keywords=[]),
+                attr="devnull", ctx=ast.Load(),
+            )],
+            keywords=[],
+        )
+        nullctx = ast.Call(
+            func=ast.Attribute(
+                value=ast.Call(func=ast.Name(id="__import__", ctx=ast.Load()),
+                               args=[ast.Constant(value="contextlib")], keywords=[]),
+                attr="nullcontext", ctx=ast.Load(),
+            ),
+            args=[], keywords=[],
+        )
+        if variant == 0:
+            return [
+                ast.With(
+                    items=[ast.withitem(context_expr=devnull,
+                                        optional_vars=ast.Name(id=jv, ctx=ast.Store()))],
+                    body=[ast.Pass()], type_comment=None,
+                ),
+            ]
+        if variant == 1:
+            return [
+                ast.With(
+                    items=[ast.withitem(context_expr=nullctx,
+                                        optional_vars=ast.Name(id=jv, ctx=ast.Store()))],
+                    body=[ast.Pass()], type_comment=None,
+                ),
+            ]
+        # 双上下文管理器
         return [
             ast.With(
                 items=[
-                    ast.withitem(
-                        context_expr=ast.Call(
-                            func=ast.Name(id="open", ctx=ast.Load()),
-                            args=[
-                                ast.Attribute(
-                                    value=ast.Call(
-                                        func=ast.Name(id="__import__", ctx=ast.Load()),
-                                        args=[ast.Constant(value="os")],
-                                        keywords=[],
-                                    ),
-                                    attr="devnull",
-                                    ctx=ast.Load(),
-                                )
-                            ],
-                            keywords=[],
-                        ),
-                        optional_vars=ast.Name(id=jv, ctx=ast.Store()),
-                    )
+                    ast.withitem(context_expr=devnull,
+                                 optional_vars=ast.Name(id=jv, ctx=ast.Store())),
+                    ast.withitem(context_expr=nullctx, optional_vars=None),
                 ],
-                body=[ast.Pass()],
-                type_comment=None,
+                body=[ast.Pass()], type_comment=None,
             ),
         ]
 
     def _junk_comprehension_dead(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        n = self._rng.randint(1, 5)
+        rng_iter = ast.Call(func=ast.Name(id="range", ctx=ast.Load()),
+                            args=[ast.Constant(value=n)], keywords=[])
+        target = ast.Name(id="x", ctx=ast.Store())
+        zero_elt = ast.BinOp(left=ast.Name(id="x", ctx=ast.Load()), op=ast.Mult(),
+                             right=ast.Constant(value=0))
+        variant = self._rng.randrange(4)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.ListComp(elt=zero_elt, generators=[
+                        ast.comprehension(target=target, iter=rng_iter, ifs=[], is_async=0)]),
+                ),
+            ]
+        if variant == 1:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.SetComp(elt=zero_elt, generators=[
+                        ast.comprehension(target=ast.Name(id="x", ctx=ast.Store()),
+                                          iter=rng_iter, ifs=[], is_async=0)]),
+                ),
+            ]
+        if variant == 2:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.DictComp(
+                        key=ast.Name(id="x", ctx=ast.Load()),
+                        value=zero_elt,
+                        generators=[ast.comprehension(target=ast.Name(id="x", ctx=ast.Store()),
+                                                      iter=rng_iter, ifs=[], is_async=0)]),
+                ),
+            ]
+        # 带恒假过滤条件的生成器表达式
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=ast.ListComp(
-                    elt=ast.BinOp(
-                        left=ast.Name(id="x", ctx=ast.Load()),
-                        op=ast.Mult(),
-                        right=ast.Constant(value=0),
-                    ),
-                    generators=[
-                        ast.comprehension(
-                            target=ast.Name(id="x", ctx=ast.Store()),
-                            iter=ast.Call(
-                                func=ast.Name(id="range", ctx=ast.Load()),
-                                args=[ast.Constant(value=self._rng.randint(1, 5))],
-                                keywords=[],
-                            ),
-                            ifs=[],
-                            is_async=0,
-                        )
-                    ],
-                ),
+                value=ast.GeneratorExp(
+                    elt=zero_elt,
+                    generators=[ast.comprehension(
+                        target=target, iter=rng_iter,
+                        ifs=[ast.Compare(left=ast.Name(id="x", ctx=ast.Load()), ops=[ast.Gt()],
+                                         comparators=[ast.Name(id="x", ctx=ast.Load())])],
+                        is_async=0)]),
             ),
         ]
 
     def _junk_ternary_dead(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.IfExp(test=ast.Constant(value=True),
+                                    body=ast.Constant(value=0), orelse=ast.Constant(value=0)),
+                ),
+            ]
+        if variant == 1:
+            a = self._rng.randint(1, 100)
+            b = a + self._rng.randint(1, 100)
+            return [
+                ast.Assign(
+                    targets=[ast.Name(id=jv, ctx=ast.Store())],
+                    value=ast.IfExp(
+                        test=ast.Compare(left=ast.Constant(value=a), ops=[ast.Gt()],
+                                         comparators=[ast.Constant(value=b)]),
+                        body=ast.Constant(value=self._rng.randint(1, 9)),
+                        orelse=ast.Constant(value=self._rng.randint(1, 9)),
+                    ),
+                ),
+            ]
+        # 链式三元
+        a = self._rng.randint(1, 100)
         return [
             ast.Assign(
                 targets=[ast.Name(id=jv, ctx=ast.Store())],
                 value=ast.IfExp(
-                    test=ast.Constant(value=True),
+                    test=ast.Compare(left=ast.Constant(value=a), ops=[ast.Eq()],
+                                     comparators=[ast.Constant(value=a)]),
                     body=ast.Constant(value=0),
-                    orelse=ast.Constant(value=0),
+                    orelse=ast.IfExp(test=ast.Constant(value=False),
+                                     body=ast.Constant(value=1), orelse=ast.Constant(value=2)),
                 ),
             ),
         ]
 
     def _junk_aug_assign(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())], value=ast.Constant(value=0)),
+                ast.AugAssign(target=ast.Name(id=jv, ctx=ast.Store()), op=ast.Mult(),
+                              value=ast.Constant(value=1)),
+            ]
+        if variant == 1:
+            return [
+                ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                           value=ast.Constant(value=self._rng.randint(1, 999))),
+                ast.AugAssign(target=ast.Name(id=jv, ctx=ast.Store()), op=ast.Add(),
+                              value=ast.Constant(value=self._rng.randint(1, 99))),
+            ]
+        # 位运算增强赋值（|1、^0、& 掩码混选）
+        op, operand = self._rng.choice([
+            (ast.BitOr(), ast.Constant(value=1)),
+            (ast.BitXor(), ast.Constant(value=0)),
+            (ast.BitAnd(), ast.Constant(value=0x7FFFFFFF)),
+        ])
         return [
-            ast.Assign(
-                targets=[ast.Name(id=jv, ctx=ast.Store())],
-                value=ast.Constant(value=0),
-            ),
-            ast.AugAssign(
-                target=ast.Name(id=jv, ctx=ast.Store()),
-                op=ast.Mult(),
-                value=ast.Constant(value=1),
-            ),
+            ast.Assign(targets=[ast.Name(id=jv, ctx=ast.Store())],
+                       value=ast.Constant(value=self._rng.randint(1, 1 << 20))),
+            ast.AugAssign(target=ast.Name(id=jv, ctx=ast.Store()), op=op, value=operand),
         ]
 
     def _junk_star_unpack(self) -> list[ast.stmt]:
         jv = self._generate_name("j")
+        variant = self._rng.randrange(3)
+        if variant == 0:
+            return [
+                ast.Assign(
+                    targets=[ast.List(
+                        elts=[ast.Starred(value=ast.Name(id=jv, ctx=ast.Store()), ctx=ast.Store())],
+                        ctx=ast.Store(),
+                    )],
+                    value=ast.List(elts=[ast.Constant(value=0)], ctx=ast.Load()),
+                ),
+            ]
+        if variant == 1:
+            # a, *b = [x, y, z]
+            head = self._generate_name("j")
+            vals = [ast.Constant(value=self._rng.randint(1, 99)) for _ in range(3)]
+            return [
+                ast.Assign(
+                    targets=[ast.Tuple(elts=[
+                        ast.Name(id=head, ctx=ast.Store()),
+                        ast.Starred(value=ast.Name(id=jv, ctx=ast.Store()), ctx=ast.Store()),
+                    ], ctx=ast.Store())],
+                    value=ast.Tuple(elts=vals, ctx=ast.Load()),
+                ),
+            ]
+        # *a, b = [x, y, z]
+        tail = self._generate_name("j")
+        vals = [ast.Constant(value=self._rng.randint(1, 99)) for _ in range(3)]
         return [
             ast.Assign(
-                targets=[ast.List(
-                    elts=[ast.Starred(value=ast.Name(id=jv, ctx=ast.Store()), ctx=ast.Store())],
-                    ctx=ast.Store(),
-                )],
-                value=ast.List(elts=[ast.Constant(value=0)], ctx=ast.Load()),
+                targets=[ast.Tuple(elts=[
+                    ast.Starred(value=ast.Name(id=jv, ctx=ast.Store()), ctx=ast.Store()),
+                    ast.Name(id=tail, ctx=ast.Store()),
+                ], ctx=ast.Store())],
+                value=ast.Tuple(elts=vals, ctx=ast.Load()),
             ),
         ]
 
@@ -3359,6 +5291,92 @@ def _cfg_has_break_continue(node: ast.AST) -> bool:
     )
 
 
+def _state_guard_expr(rng: random.Random, state_name: str, allow_opaque: bool = False) -> ast.expr:
+    """状态机 while 守卫：随机选择恒真不变式（s 为正数时为真、s==0 时为假）。
+
+    供 CFG 状态机与旧版控制流平坦化共用，增加静态识别难度。
+    """
+    s = ast.Name(id=state_name, ctx=ast.Load())
+    nonzero = ast.Compare(
+        left=ast.Name(id=state_name, ctx=ast.Load()),
+        ops=[ast.NotEq()],
+        comparators=[ast.Constant(value=0)],
+    )
+
+    def invariant(node: ast.expr) -> ast.expr:
+        return ast.BoolOp(op=ast.And(), values=[nonzero, node])
+
+    choices = ["ne", "gt", "truthy", "square", "bitor", "band", "neg", "div",
+               "shl", "mul", "mod"]
+    if allow_opaque:
+        choices.append("opaque")
+    variant = rng.choice(choices)
+    if variant == "ne":
+        return nonzero
+    if variant == "gt":
+        return ast.Compare(left=s, ops=[ast.Gt()], comparators=[ast.Constant(value=0)])
+    if variant == "truthy":
+        return s
+    if variant == "square":
+        return invariant(ast.Compare(
+            left=ast.BinOp(left=s, op=ast.Mult(), right=s),
+            ops=[ast.GtE()],
+            comparators=[s],
+        ))
+    if variant == "bitor":
+        return invariant(ast.Compare(
+            left=ast.BinOp(left=s, op=ast.BitOr(), right=s),
+            ops=[ast.Eq()],
+            comparators=[s],
+        ))
+    if variant == "band":
+        return invariant(ast.Compare(
+            left=ast.BinOp(left=s, op=ast.BitAnd(), right=s),
+            ops=[ast.Eq()],
+            comparators=[s],
+        ))
+    if variant == "neg":
+        return invariant(ast.Compare(
+            left=ast.UnaryOp(op=ast.USub(), operand=s),
+            ops=[ast.Lt()],
+            comparators=[ast.Constant(value=0)],
+        ))
+    if variant == "div":
+        return invariant(ast.Compare(
+            left=ast.BinOp(left=s, op=ast.FloorDiv(), right=s),
+            ops=[ast.Eq()],
+            comparators=[ast.Constant(value=1)],
+        ))
+    if variant == "shl":
+        # s > 0 时 (s << 1) > s 恒成立
+        return invariant(ast.Compare(
+            left=ast.BinOp(left=s, op=ast.LShift(), right=ast.Constant(value=1)),
+            ops=[ast.Gt()],
+            comparators=[s],
+        ))
+    if variant == "mul":
+        # 2*s == s + s 对任意整数成立
+        return invariant(ast.Compare(
+            left=ast.BinOp(left=ast.Constant(value=2), op=ast.Mult(), right=s),
+            ops=[ast.Eq()],
+            comparators=[ast.BinOp(left=s, op=ast.Add(), right=s)],
+        ))
+    if variant == "mod":
+        # 任意整数的 % 2 只能是 0 或 1（Python 取模非负性质）
+        return invariant(ast.Compare(
+            left=ast.BinOp(left=s, op=ast.Mod(), right=ast.Constant(value=2)),
+            ops=[ast.In()],
+            comparators=[ast.List(elts=[ast.Constant(value=0), ast.Constant(value=1)],
+                                   ctx=ast.Load())],
+        ))
+    # opaque：状态值按位自反恒等（s ^ s == 0），静态化简器最不友好
+    return invariant(ast.Compare(
+        left=ast.BinOp(left=s, op=ast.BitXor(), right=s),
+        ops=[ast.Eq()],
+        comparators=[ast.Constant(value=0)],
+    ))
+
+
 def _cfg_loop_has_atomic_jump(loop_stmt) -> bool:
     """循环体里的 try/with/match 含 break/continue 时，整个循环保持原子。
 
@@ -3380,13 +5398,23 @@ def _cfg_loop_has_atomic_jump(loop_stmt) -> bool:
 class _CfgOptions:
     """通用 CFG 的调参项。"""
 
-    def __init__(self, max_blocks: int = 256, decoys: int = 0, dispatch: str = "auto") -> None:
+    def __init__(self, max_blocks: int = 256, decoys: int = 0, dispatch: str = "auto",
+                 state_encode: bool = False, exc_flow: bool = False) -> None:
         self.max_blocks = max(3, int(max_blocks))
         self.decoys = max(0, int(decoys))
         self.dispatch = dispatch if dispatch in ("auto", "if", "match", "tree", "random") else "auto"
+        self.state_encode = bool(state_encode)
+        self.exc_flow = bool(exc_flow)
+        self.exc_class: str | None = None
 
 
 class _CfgBuilder:
+    # 可合并进同一状态块的"简单"语句（无控制流转移、无名字作用域声明）
+    _SIMPLE_STMTS = (
+        ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr,
+        ast.Import, ast.ImportFrom, ast.Delete, ast.Assert, ast.Pass,
+    )
+
     def __init__(self, owner: "Obfuscator", name_factory, rng: random.Random, options: _CfgOptions) -> None:
         self.owner = owner
         self._name = name_factory
@@ -3396,9 +5424,38 @@ class _CfgBuilder:
         self.global_names: list[str] = []
         self.nonlocal_names: list[str] = []
         self.atomic_loops = 0
+        self.allow_exc = False
+        self.exc_var = ""
+        self.used_exc = False
+        # 异常驱动边的触发概率按函数随机扰动，避免统一的 0.4 指纹
+        self.exc_prob = rng.uniform(0.25, 0.45)
 
     def name(self, prefix: str = "") -> str:
         return self._name(prefix)
+
+    def _group_simple(self, stmts) -> list[list[ast.stmt]]:
+        """把相邻简单语句按概率合并为 2-3 条一组的状态块。
+
+        Global/Nonlocal 与一切控制流语句保持独立，交由 lower_stmt 处理。
+        """
+        groups: list[list[ast.stmt]] = []
+        index = 0
+        total = len(stmts)
+        while index < total:
+            stmt = stmts[index]
+            if (isinstance(stmt, self._SIMPLE_STMTS) and self.rng.random() < 0.55
+                    and index + 1 < total
+                    and isinstance(stmts[index + 1], self._SIMPLE_STMTS)):
+                size = min(self.rng.randint(2, 3), total - index)
+                group: list[ast.stmt] = []
+                while len(group) < size and isinstance(stmts[index], self._SIMPLE_STMTS):
+                    group.append(stmts[index])
+                    index += 1
+                groups.append(group)
+            else:
+                groups.append([stmt])
+                index += 1
+        return groups
 
     def new_block(self, stmts=None, term=None) -> int:
         if len(self.blocks) >= self.options.max_blocks:
@@ -3408,8 +5465,11 @@ class _CfgBuilder:
 
     def lower(self, stmts, nxt: int, loop: "_CfgLoop | None") -> int:
         cur = nxt
-        for stmt in reversed(stmts):
-            cur = self.lower_stmt(stmt, cur, loop)
+        for group in reversed(self._group_simple(stmts)):
+            if len(group) == 1:
+                cur = self.lower_stmt(group[0], cur, loop)
+            else:
+                cur = self.new_block(stmts=group, term=_CfgGoto(cur))
         return cur
 
     def lower_stmt(self, stmt: ast.stmt, nxt: int, loop: "_CfgLoop | None") -> int:
@@ -3540,98 +5600,158 @@ class _CfgBuilder:
         decoys = self.options.decoys if real_blocks > 2 else 0
         states = self.rng.sample(range(1, 1 << 30), real_blocks + decoys)
         state_name = self.name("s")
+        use_table = self.options.state_encode
+        table_name = self.name("t") if use_table else ""
+        # 状态表加密：表内存放 state ^ K，运行期解码，文件中不出现裸状态值
+        tkey = (self.rng.getrandbits(28) | 1) if use_table else 0
+        k_name = self.name("k") if use_table else ""
+        # mask-map 状态域镜像（非表模式）：所有状态号先与每函数掩码 m 异或再落盘，
+        # 派发与跳转全部在 enc 域完成；m 本身经字面量收尾扫描再做数字混淆。
+        # 表模式已有 XOR 密钥，二者互斥。
+        use_map = (not use_table) and self.rng.random() < 0.6
+        m_val = 0
+        m_name = ""
+        if use_map:
+            while True:
+                m_val = self.rng.getrandbits(30) | 1
+                if m_val not in states:
+                    break
+            m_name = self.name("m")
+        if self.allow_exc and self.options.exc_class:
+            self.exc_var = self.name("e")
 
         if decoys:
-            junk_name = self.name("j")
-            for index in range(decoys):
+            # 诱饵块语句多样化（复用死代码伪造模式），跳转目标随机指向真实块
+            for _ in range(decoys):
                 self.blocks.append(
                     _CfgBlock(
-                        stmts=[
-                            ast.Assign(
-                                targets=[ast.Name(id=junk_name, ctx=ast.Store())],
-                                value=ast.Constant(value=index),
-                            )
-                        ],
-                        term=_CfgGoto(0),
+                        stmts=list(self.owner._make_fake_code_body()),
+                        term=_CfgGoto(self.rng.randrange(real_blocks)),
                     )
                 )
             self.owner.stats["cfg.decoy_blocks"] = (
                 self.owner.stats.get("cfg.decoy_blocks", 0) + decoys
             )
 
-        def assign(value: int) -> ast.Assign:
+        def assign_const(value: int) -> ast.Assign:
             return ast.Assign(
                 targets=[ast.Name(id=state_name, ctx=ast.Store())],
                 value=ast.Constant(value=value),
             )
 
+        def state_value(index: int) -> ast.expr:
+            if use_table:
+                return ast.BinOp(
+                    left=ast.Subscript(
+                        value=ast.Name(id=table_name, ctx=ast.Load()),
+                        slice=ast.Constant(value=index),
+                        ctx=ast.Load(),
+                    ),
+                    op=ast.BitXor(),
+                    right=ast.Name(id=k_name, ctx=ast.Load()),
+                )
+            return ast.Constant(value=states[index] ^ m_val)
+
+        def assign_state(index: int) -> ast.Assign:
+            return ast.Assign(
+                targets=[ast.Name(id=state_name, ctx=ast.Store())],
+                value=state_value(index),
+            )
+
+        def goto_stmt(target: int) -> ast.stmt:
+            """状态跳转：按概率改写为"抛隐藏异常 → 外层捕获恢复"的异常驱动边。"""
+            if self.allow_exc and self.rng.random() < self.exc_prob:
+                self.used_exc = True
+                self.owner.stats["cfg.exc_edges"] = self.owner.stats.get("cfg.exc_edges", 0) + 1
+                return ast.Raise(
+                    exc=ast.Call(
+                        func=ast.Name(id=self.options.exc_class, ctx=ast.Load()),
+                        args=[state_value(target)],
+                        keywords=[],
+                    ),
+                    cause=None,
+                )
+            return assign_state(target)
+
         def term_code(term) -> list[ast.stmt]:
             if isinstance(term, _CfgGoto):
-                return [assign(states[term.target])]
+                return [goto_stmt(term.target)]
             if isinstance(term, _CfgBranch):
                 return [
                     ast.If(
                         test=term.test,
-                        body=[assign(states[term.then_target])],
-                        orelse=[assign(states[term.else_target])],
+                        body=[goto_stmt(term.then_target)],
+                        orelse=[goto_stmt(term.else_target)],
                     )
                 ]
             if isinstance(term, _CfgEnd):
-                return [assign(0)] if term.stmt is None else [term.stmt]
+                return [assign_const(0)] if term.stmt is None else [term.stmt]
             raise _CfgBail("bad-terminator")
 
         order = list(range(len(self.blocks)))
         self.rng.shuffle(order)
-        cases = [
-            (states[index], list(self.blocks[index].stmts) + term_code(self.blocks[index].term))
-            for index in order
-        ]
-
-        dispatch = self.emit_dispatch(cases, state_name)
-        choices = ["ne", "gt", "truthy"]
-        if self.options.dispatch == "random":
-            choices.append("opaque")
-        state_test = self.rng.choice(choices)
-        state_ref = ast.Name(id=state_name, ctx=ast.Load())
-        if state_test == "truthy":
-            guard: ast.expr = state_ref
-        elif state_test == "opaque":
-            guard = ast.BoolOp(
-                op=ast.And(),
-                values=[
-                    ast.Compare(
-                        left=state_ref,
-                        ops=[ast.NotEq()],
-                        comparators=[ast.Constant(value=0)],
-                    ),
-                    ast.Compare(
-                        left=ast.BinOp(
-                            left=ast.Name(id=state_name, ctx=ast.Load()),
-                            op=ast.BitXor(),
-                            right=ast.Name(id=state_name, ctx=ast.Load()),
-                        ),
-                        ops=[ast.Eq()],
-                        comparators=[ast.Constant(value=0)],
-                    ),
-                ],
-            )
+        if use_table:
+            cases = [
+                (index, list(self.blocks[index].stmts) + term_code(self.blocks[index].term))
+                for index in order
+            ]
         else:
-            comparator = ast.NotEq() if state_test == "ne" else ast.Gt()
-            guard = ast.Compare(
-                left=state_ref,
-                ops=[comparator],
-                comparators=[ast.Constant(value=0)],
-            )
+            cases = [
+                (states[index] ^ m_val, list(self.blocks[index].stmts) + term_code(self.blocks[index].term))
+                for index in order
+            ]
+
+        dispatch = self.emit_dispatch(cases, state_name, table_name if use_table else None, states,
+                                      k_name if use_table else None, m_val if use_map else 0)
+        guard = _state_guard_expr(self.rng, state_name, allow_opaque=self.options.dispatch == "random")
         loop = ast.While(test=guard, body=dispatch, orelse=[])
+        if self.used_exc:
+            loop.body = [ast.Try(
+                body=dispatch,
+                handlers=[ast.ExceptHandler(
+                    type=ast.Name(id=self.options.exc_class, ctx=ast.Load()),
+                    name=self.exc_var,
+                    body=[ast.Assign(
+                        targets=[ast.Name(id=state_name, ctx=ast.Store())],
+                        value=ast.Subscript(
+                            value=ast.Attribute(
+                                value=ast.Name(id=self.exc_var, ctx=ast.Load()),
+                                attr="args",
+                                ctx=ast.Load(),
+                            ),
+                            slice=ast.Constant(value=0),
+                            ctx=ast.Load(),
+                        ),
+                    )],
+                )],
+                orelse=[],
+                finalbody=[],
+            )]
 
         prefix: list[ast.stmt] = []
         if self.global_names:
             prefix.append(ast.Global(names=list(self.global_names)))
         if self.nonlocal_names:
             prefix.append(ast.Nonlocal(names=list(self.nonlocal_names)))
-        return prefix + [assign(states[entry]), loop]
+        if use_table:
+            prefix.append(ast.Assign(
+                targets=[ast.Name(id=k_name, ctx=ast.Store())],
+                value=ast.Constant(value=tkey),
+            ))
+            prefix.append(ast.Assign(
+                targets=[ast.Name(id=table_name, ctx=ast.Store())],
+                value=ast.Tuple(elts=[ast.Constant(value=s ^ tkey) for s in states], ctx=ast.Load()),
+            ))
+            self.owner.stats["cfg.state_tables"] = self.owner.stats.get("cfg.state_tables", 0) + 1
+        elif use_map:
+            prefix.append(ast.Assign(
+                targets=[ast.Name(id=m_name, ctx=ast.Store())],
+                value=ast.Constant(value=m_val),
+            ))
+        return prefix + [assign_state(entry), loop]
 
-    def emit_dispatch(self, cases, state_name: str) -> list[ast.stmt]:
+    def emit_dispatch(self, cases, state_name: str, table_name: str | None = None, states=None,
+                      table_key: str | None = None, mask_val: int = 0) -> list[ast.stmt]:
         style = self.options.dispatch
         if style == "random":
             if len(cases) >= 12:
@@ -3644,20 +5764,72 @@ class _CfgBuilder:
             style = "if"
         if style == "if" and len(cases) > 32:
             style = "match"
+        if style == "match" and table_name is not None:
+            # match 分支值必须是字面量；状态表模式下改用树派发
+            style = "tree"
+        if style == "if" and len(cases) >= 12 and self.rng.random() < 0.5:
+            # 分桶派发：先按 s & mask 粗分桶，桶内再做精确匹配，
+            # 打乱线性 if 链的单调结构
+            return self.emit_bucketed(cases, state_name, table_name, table_key, states)
         if style == "tree":
-            return self.emit_tree(cases, state_name)
+            return self.emit_tree(cases, state_name, table_name, states, table_key)
         if style == "match":
             return self.emit_match(cases, state_name)
-        return self.emit_if_chain(cases, state_name)
+        return self.emit_if_chain(cases, state_name, table_name, table_key)
+
+    def emit_bucketed(self, cases, state_name: str, table_name: str | None = None,
+                      table_key: str | None = None, states=None) -> list[ast.stmt]:
+        def domain_of(item) -> int:
+            # 运行期状态域：表模式经 XOR 解码后为明文状态值；非表模式即 case 携带值
+            return states[item[0]] if table_name is not None else item[0]
+
+        mask = (1 << self.rng.randint(2, 4)) - 1
+        buckets: dict[int, list] = {}
+        for item in cases:
+            buckets.setdefault(domain_of(item) & mask, []).append(item)
+        state_ref = ast.Name(id=state_name, ctx=ast.Load())
+
+        links: list[ast.stmt] = []
+        for bucket_key in sorted(buckets):
+            inner = _CfgBuilder.emit_if_chain(
+                buckets[bucket_key], state_name, table_name, table_key)
+            links.append(ast.If(
+                test=ast.Compare(
+                    left=ast.BinOp(left=state_ref, op=ast.BitAnd(),
+                                   right=ast.Constant(value=mask)),
+                    ops=[ast.Eq()],
+                    comparators=[ast.Constant(value=bucket_key)],
+                ),
+                body=inner,
+                orelse=[],
+            ))
+        for index in range(len(links) - 1, 0, -1):
+            links[index - 1].orelse = [links[index]]
+        links[-1].orelse = [_CfgBuilder._runtime_error()]
+        return [links[0]]
 
     @staticmethod
-    def emit_if_chain(cases, state_name: str) -> list[ast.stmt]:
+    def emit_if_chain(cases, state_name: str, table_name: str | None = None,
+                      table_key: str | None = None) -> list[ast.stmt]:
+        def value_expr(value):
+            if table_name is not None:
+                sub = ast.Subscript(
+                    value=ast.Name(id=table_name, ctx=ast.Load()),
+                    slice=ast.Constant(value=value),
+                    ctx=ast.Load(),
+                )
+                if table_key is not None:
+                    return ast.BinOp(left=sub, op=ast.BitXor(),
+                                     right=ast.Name(id=table_key, ctx=ast.Load()))
+                return sub
+            return ast.Constant(value=value)
+
         links = [
             ast.If(
                 test=ast.Compare(
                     left=ast.Name(id=state_name, ctx=ast.Load()),
                     ops=[ast.Eq()],
-                    comparators=[ast.Constant(value=value)],
+                    comparators=[value_expr(value)],
                 ),
                 body=body,
                 orelse=[],
@@ -3694,8 +5866,25 @@ class _CfgBuilder:
         ]
 
     @staticmethod
-    def emit_tree(cases, state_name: str) -> list[ast.stmt]:
-        ordered = sorted(cases, key=lambda item: item[0])
+    def emit_tree(cases, state_name: str, table_name: str | None = None, states=None,
+                  table_key: str | None = None) -> list[ast.stmt]:
+        if table_name is not None:
+            ordered = sorted(cases, key=lambda item: states[item[0]])
+        else:
+            ordered = sorted(cases, key=lambda item: item[0])
+
+        def value_expr(value):
+            if table_name is not None:
+                sub = ast.Subscript(
+                    value=ast.Name(id=table_name, ctx=ast.Load()),
+                    slice=ast.Constant(value=value),
+                    ctx=ast.Load(),
+                )
+                if table_key is not None:
+                    return ast.BinOp(left=sub, op=ast.BitXor(),
+                                     right=ast.Name(id=table_key, ctx=ast.Load()))
+                return sub
+            return ast.Constant(value=value)
 
         def build(items) -> list[ast.stmt]:
             if len(items) == 1:
@@ -3705,7 +5894,7 @@ class _CfgBuilder:
                         test=ast.Compare(
                             left=ast.Name(id=state_name, ctx=ast.Load()),
                             ops=[ast.Eq()],
-                            comparators=[ast.Constant(value=value)],
+                            comparators=[value_expr(value)],
                         ),
                         body=list(body),
                         orelse=[_CfgBuilder._runtime_error()],
@@ -3717,7 +5906,7 @@ class _CfgBuilder:
                     test=ast.Compare(
                         left=ast.Name(id=state_name, ctx=ast.Load()),
                         ops=[ast.Lt()],
-                        comparators=[ast.Constant(value=items[pivot][0])],
+                        comparators=[value_expr(items[pivot][0])],
                     ),
                     body=build(items[:pivot]),
                     orelse=build(items[pivot:]),
@@ -3740,6 +5929,7 @@ def _cfg_extract_docstring(body):
 
 def _cfg_build(owner: "Obfuscator", node, rng: random.Random, name_factory, options: _CfgOptions) -> list[ast.stmt]:
     doc, body = _cfg_extract_docstring(node.body)
+    has_yield = any(isinstance(sub, (ast.Yield, ast.YieldFrom)) for sub in _cfg_walk_local(body))
     for sub in _cfg_walk_local(body):
         if isinstance(sub, ast.Name) and sub.id == "__class__":
             raise _CfgBail("class-cell")
@@ -3754,6 +5944,7 @@ def _cfg_build(owner: "Obfuscator", node, rng: random.Random, name_factory, opti
             if name in {"locals", "vars", "eval", "exec", "super"}:
                 raise _CfgBail("introspection")
     builder = _CfgBuilder(owner, name_factory, rng, options)
+    builder.allow_exc = bool(options.exc_flow and options.exc_class and not has_yield)
     exit_block = builder.new_block(term=_CfgEnd())
     entry = builder.lower(body, exit_block, None)
     if len(builder.blocks) < 3:
@@ -3801,13 +5992,35 @@ class CFGPass(PipelinePass):
         return ctx.obfuscator.cfg_flatten
 
     def run(self, tree: ast.Module, ctx: PassContext) -> ast.Module:
+        obf = ctx.obfuscator
         options = _CfgOptions(
-            max_blocks=ctx.obfuscator.cfg_max_blocks,
-            decoys=ctx.obfuscator.cfg_decoy,
-            dispatch=ctx.obfuscator.cfg_dispatch,
+            max_blocks=obf.cfg_max_blocks,
+            decoys=obf.cfg_decoy,
+            dispatch=obf.cfg_dispatch,
+            state_encode=getattr(obf, "cfg_state_encode", False),
+            exc_flow=getattr(obf, "exc_flow", False),
         )
-        transformer = _CfgTransformer(ctx.obfuscator, ctx.rng_for("cfg"), ctx.new_name, options)
-        return transformer.visit(tree)
+        if options.exc_flow:
+            options.exc_class = ctx.new_name("X")
+        exc_before = ctx.stats.get("cfg.exc_edges", 0)
+        transformer = _CfgTransformer(obf, ctx.rng_for("cfg"), ctx.new_name, options)
+        tree = transformer.visit(tree)
+        if options.exc_flow and ctx.stats.get("cfg.exc_edges", 0) > exc_before:
+            preamble = [ast.Assign(
+                targets=[ast.Name(id=options.exc_class, ctx=ast.Store())],
+                value=ast.Call(
+                    func=ast.Name(id="type", ctx=ast.Load()),
+                    args=[
+                        ast.Constant(value="X"),
+                        ast.Tuple(elts=[ast.Name(id="Exception", ctx=ast.Load())], ctx=ast.Load()),
+                        ast.Dict(keys=[], values=[]),
+                    ],
+                    keywords=[],
+                ),
+            )]
+            index = _module_preamble_end(tree.body)
+            tree.body[index:index] = preamble
+        return tree
 
 
 # ============================================================
@@ -4168,6 +6381,11 @@ class _SplitTransformer(ast.NodeTransformer):
 
     def _make_helper(self, chunk, params, returned):
         helper_name = self.ctx.new_name("p")
+        # 注册为用户函数：visit_Name 的守卫依赖 _user_funcs 判定
+        # "func-rename 关闭时函数名不参与变量改名"，拆分 helper 与
+        # CollectPass 收集的函数必须同等对待，否则 def 与调用点会走向
+        # 不同的改名路径（定义保留原名、调用被改成 v 名）导致 NameError。
+        self.owner._user_funcs.add(helper_name)
         helper_body = list(chunk)
         if returned:
             helper_body.append(ast.Return(value=_split_return_expr(returned)))
@@ -4514,20 +6732,56 @@ def _indirect_preamble(mapping: dict[str, int], table_name: str, getter_name: st
         targets=[ast.Name(id=globals_name, ctx=ast.Store())],
         value=ast.Call(func=ast.Name(id="globals", ctx=ast.Load()), args=[], keywords=[]),
     )
+    # 名字反转后再按键值循环移位存放（双字节级变换），getter 运行期逆旋+反转还原
     table = ast.Assign(
         targets=[ast.Name(id=table_name, ctx=ast.Store())],
         value=ast.Dict(
             keys=[ast.Constant(value=key) for key in mapping.values()],
-            values=[ast.Constant(value=name[::-1]) for name in mapping.keys()],
+            values=[
+                ast.Constant(value=(lambda rev, r: rev[r:] + rev[:r])(name[::-1], key % len(name)))
+                for name, key in mapping.items()
+            ],
         ),
     )
-    inner = ast.Subscript(
-        value=ast.Name(id=table_name, ctx=ast.Load()),
-        slice=ast.Name(id="_k", ctx=ast.Load()),
+    val_name = "_v"
+    rot_name = "_r"
+    load_val = ast.Assign(
+        targets=[ast.Name(id=val_name, ctx=ast.Store())],
+        value=ast.Subscript(
+            value=ast.Name(id=table_name, ctx=ast.Load()),
+            slice=ast.Name(id="_k", ctx=ast.Load()),
+            ctx=ast.Load(),
+        ),
+    )
+    load_rot = ast.Assign(
+        targets=[ast.Name(id=rot_name, ctx=ast.Store())],
+        value=ast.BinOp(
+            left=ast.Name(id="_k", ctx=ast.Load()),
+            op=ast.Mod(),
+            right=ast.Call(
+                func=ast.Name(id="len", ctx=ast.Load()),
+                args=[ast.Name(id=val_name, ctx=ast.Load())],
+                keywords=[],
+            ),
+        ),
+    )
+    # 逆旋转：_v[-_r:] + _v[:-_r]（_r 为 0 时恒等于原串）
+    tail = ast.Subscript(
+        value=ast.Name(id=val_name, ctx=ast.Load()),
+        slice=ast.Slice(lower=ast.UnaryOp(op=ast.USub(), operand=ast.Name(id=rot_name, ctx=ast.Load())),
+                        upper=None, step=None),
         ctx=ast.Load(),
     )
+    head = ast.Subscript(
+        value=ast.Name(id=val_name, ctx=ast.Load()),
+        slice=ast.Slice(lower=None,
+                        upper=ast.UnaryOp(op=ast.USub(), operand=ast.Name(id=rot_name, ctx=ast.Load())),
+                        step=None),
+        ctx=ast.Load(),
+    )
+    unrotated = ast.BinOp(left=tail, op=ast.Add(), right=head)
     reversed_name = ast.Subscript(
-        value=inner,
+        value=unrotated,
         slice=ast.Slice(lower=None, upper=None, step=ast.Constant(value=-1)),
         ctx=ast.Load(),
     )
@@ -4542,7 +6796,7 @@ def _indirect_preamble(mapping: dict[str, int], table_name: str, getter_name: st
             posonlyargs=[], args=[ast.arg(arg="_k")], vararg=None,
             kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[],
         ),
-        body=[ast.Return(value=lookup)],
+        body=[load_val, load_rot, ast.Return(value=lookup)],
         decorator_list=[],
         returns=None,
     )
@@ -4579,6 +6833,445 @@ class CallIndirectPass(PipelinePass):
 
 
 # ============================================================
+# 常量池：集中加密 + 密钥拆分 + 字面量收尾扫描
+# ============================================================
+
+def _collect_pool_exempt_nodes(tree: ast.Module) -> set[int]:
+    """收集不允许进池/扫描的常量节点 id。
+
+    - 文档字符串位置（keep-doc 时保留原样）；
+    - match 模式：MatchValue 的分支值必须是字面量；
+    - 类型注解：保持注解表达式原样，避免牵连 typing 语义。
+    """
+    exempt: set[int] = set()
+
+    def mark(node: ast.AST) -> None:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Constant):
+                exempt.add(id(sub))
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                exempt.add(id(body[0].value))
+        if isinstance(node, ast.Match):
+            for case in node.cases:
+                mark(case.pattern)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.returns is not None:
+                mark(node.returns)
+            args = node.args
+            for a in args.args + args.posonlyargs + args.kwonlyargs:
+                if a.annotation is not None:
+                    mark(a.annotation)
+            if args.vararg is not None and args.vararg.annotation is not None:
+                mark(args.vararg.annotation)
+            if args.kwarg is not None and args.kwarg.annotation is not None:
+                mark(args.kwarg.annotation)
+        if isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            mark(node.annotation)
+    return exempt
+
+
+class _PoolTransformer(ast.NodeTransformer):
+    """扫描整棵树：str/bytes 常量入池，裸整数再做一次数字混淆。"""
+
+    def __init__(self, owner: "Obfuscator", ctx: "PassContext", rng: random.Random,
+                 pooling: bool, sweep_numbers: bool, exempt: set[int]) -> None:
+        self.owner = owner
+        self.ctx = ctx
+        self.rng = rng
+        self.pooling = pooling
+        self.sweep_numbers = sweep_numbers
+        self.exempt = exempt
+        # (明文字节, 条目种子, 是否为 str)
+        self.entries: list[tuple[bytes, int, bool]] = []
+        self.pooled_count = 0
+        self.number_count = 0
+        # 解码器名字必须先于遍历生成：遍历期间就要构造解码调用节点
+        self.n_decoder = ctx.new_name("D") if pooling else ""
+        self.n_blobs = ""
+        self.n_seeds = ""
+        self.n_flags = ""
+        self.n_tmode = ""
+        self.n_cache = ""
+        self.n_hash = ""
+        self.extra_transforms = 0
+
+    # ---------- 常量访问器 ----------
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> ast.JoinedStr:
+        """f-string 的纯文本段不能放裸 Call，需包成 FormattedValue 再入池。
+
+        文本段按求值顺序拼接，替换为等值的插值表达式后最终字符串不变。
+        """
+        if self.pooling:
+            new_values = []
+            for part in node.values:
+                if (isinstance(part, ast.Constant) and isinstance(part.value, str) and part.value
+                        and id(part) not in self.exempt
+                        and not getattr(part, "is_docstring", False)):
+                    call = self._pool_value(part.value, True)
+                    new_values.append(ast.FormattedValue(value=call, conversion=-1, format_spec=None))
+                else:
+                    new_values.append(part)
+            node.values = new_values
+        self.generic_visit(node)
+        return node
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        if id(node) in self.exempt or getattr(node, "is_docstring", False):
+            return node
+        value = node.value
+        if self.pooling and isinstance(value, str) and value:
+            return self._pool_value(value, True)
+        if self.pooling and isinstance(value, bytes) and value:
+            return self._pool_value(value, False)
+        if (self.sweep_numbers and isinstance(value, int) and not isinstance(value, bool)
+                and value.bit_length() <= 256):
+            try:
+                self.number_count += 1
+                return self._obfuscate_int_value(value)
+            except Exception:
+                self.number_count -= 1
+                return node
+        return node
+
+    def _pool_value(self, value: str | bytes, is_str: bool) -> ast.expr:
+        data = value.encode("utf-8") if is_str else value
+        seed = self.rng.getrandbits(48) | (1 << 47)
+        self.entries.append((data, seed, is_str))
+        self.pooled_count += 1
+        return ast.Call(
+            func=ast.Name(id=self.n_decoder, ctx=ast.Load()),
+            args=[ast.Constant(value=len(self.entries) - 1)],
+            keywords=[],
+        )
+
+    # ---------- 数字混淆（复用主混淆器的原语） ----------
+
+    def _obfuscate_int_value(self, val: int) -> ast.AST:
+        if val == 0:
+            return self.owner._obfuscate_zero()
+        if val < 0:
+            return ast.UnaryOp(op=ast.USub(), operand=self._obf_nonneg(-val))
+        return self._obf_nonneg(val)
+
+    def _obf_nonneg(self, val: int) -> ast.AST:
+        if val < 100000:
+            return self.owner._obfuscate_int(val, self.rng.randrange(14))
+        if self.rng.random() < 0.5:
+            # 加掩码双步：n = (val + k1) ^ k2，还原 (n ^ k2) - k1，双运算阻断折叠
+            k1 = self.rng.getrandbits(val.bit_length() + 3)
+            k2 = self.rng.getrandbits(val.bit_length() + 4) | 1
+            return ast.Call(
+                func=ast.Lambda(
+                    args=ast.arguments(
+                        posonlyargs=[], args=[ast.arg(arg="n")], kwonlyargs=[],
+                        kw_defaults=[], defaults=[],
+                    ),
+                    body=ast.BinOp(
+                        left=ast.BinOp(
+                            left=ast.Name(id="n", ctx=ast.Load()),
+                            op=ast.BitXor(), right=ast.Constant(value=k2),
+                        ),
+                        op=ast.Sub(), right=ast.Constant(value=k1),
+                    ),
+                ),
+                args=[ast.Constant(value=(val + k1) ^ k2)], keywords=[],
+            )
+        # 大整数走"随机掩码 XOR + lambda 包裹"路径，阻断常量折叠
+        mask = self.rng.getrandbits(val.bit_length()) | 1
+        return ast.Call(
+            func=ast.Lambda(
+                args=ast.arguments(
+                    posonlyargs=[], args=[ast.arg(arg="n")], kwonlyargs=[],
+                    kw_defaults=[], defaults=[],
+                ),
+                body=ast.BinOp(
+                    left=ast.Name(id="n", ctx=ast.Load()),
+                    op=ast.BitXor(), right=ast.Constant(value=mask),
+                ),
+            ),
+            args=[ast.Constant(value=val ^ mask)], keywords=[],
+        )
+
+    # ---------- 池基础设施 ----------
+
+    def build_pool_module(self, tree: ast.Module, key_split: bool, chain: bool = False) -> ast.Module:
+        """在模块前导区生成密文表、拆分密钥与自加固解码函数。
+
+        chain=True 时启用记忆链：条目 i 的密钥流混入链状态 state_i，
+        state_i 由链首种子与**前序全部条目明文**逐步摘要演化而来——
+        单个条目无法独立解密，必须按索引顺序完整解码前序条目。
+        链首种子不以整数字面量出现，而由模块加载期的字节折叠推导式
+        计算得出，静态提取必须先模拟该推导。
+        """
+        self.n_blobs = self.ctx.new_name("P")
+        self.n_seeds = self.ctx.new_name("P")
+        self.n_flags = self.ctx.new_name("P")
+        self.n_tmode = self.ctx.new_name("T")
+        self.n_cache = self.ctx.new_name("P")
+        self.n_hash = self.ctx.new_name("H")
+        n_state = self.ctx.new_name("C") if chain else ""
+
+        mask = self.rng.getrandbits(32)
+        if key_split:
+            m1_name = self.ctx.new_name("M")
+            m2_name = self.ctx.new_name("M")
+            m_b = self.rng.getrandbits(32)
+            m_a = mask ^ m_b
+            mask_stmts = [
+                ast.Assign(targets=[ast.Name(id=m1_name, ctx=ast.Store())], value=self._obf_nonneg(m_a)),
+                ast.Assign(targets=[ast.Name(id=m2_name, ctx=ast.Store())], value=self._obf_nonneg(m_b)),
+            ]
+            mask_src = f"{m1_name} ^ {m2_name}"
+        else:
+            m1_name = self.ctx.new_name("M")
+            mask_stmts = [
+                ast.Assign(targets=[ast.Name(id=m1_name, ctx=ast.Store())], value=self._obf_nonneg(mask)),
+            ]
+            mask_src = m1_name
+
+        # 链首种子的运行期推导：随机字节列表经循环折叠得到 48 位种子。
+        # 编码端与运行期求同一表达式，种子本身不出现在任何字面量中。
+        chain_seed = 0
+        chain_stmts: list[ast.stmt] = []
+        if chain:
+            k1 = self.rng.randint(1, 255)
+            disp = [self.rng.getrandbits(8) for _ in range(6)]
+            form = self.rng.randrange(3)
+            if form == 0:
+                # _g = ((_g << 8) | (b ^ k1)) & M48 逐字节推进
+                for b in disp:
+                    chain_seed = (((chain_seed << 8) | (b ^ k1)) & ((1 << 48) - 1))
+                fold_body = (f"{n_state} = 0\n"
+                             f"for _b in [{', '.join(str(b) for b in disp)}]:\n"
+                             f"    {n_state} = (({n_state} << 8) | (_b ^ {k1})) & 281474976710655\n")
+            elif form == 1:
+                # 推进后再异或随机 8 位分量，打乱线性折叠结构
+                k8 = self.rng.getrandbits(8) | 1
+                for b in disp:
+                    chain_seed = ((((chain_seed << 8) | (b ^ k1)) & ((1 << 48) - 1)) ^ k8)
+                fold_body = (f"{n_state} = 0\n"
+                             f"for _b in [{', '.join(str(b) for b in disp)}]:\n"
+                             f"    {n_state} = (((({n_state} << 8) | (_b ^ {k1})) & 281474976710655)"
+                             f" ^ {k8})\n")
+            else:
+                # 加权位和形式：sum(b << 8i) ^ k2，展开为推导式
+                k2 = self.rng.getrandbits(48)
+                chain_seed = (sum(((b ^ k1) << (8 * i)) for i, b in enumerate(disp)) ^ k2) & ((1 << 48) - 1)
+                fold_body = (f"{n_state} = (sum((_b ^ {k1}) << (8 * _j) for _j, _b in "
+                             f"enumerate([{', '.join(str(b) for b in disp)}])) ^ {k2}) "
+                             f"& 281474976710655\n")
+            chain_stmts = [
+                *ast.parse(fold_body).body,
+                ast.Assign(
+                    targets=[ast.Name(id=n_state, ctx=ast.Store())],
+                    value=ast.List(elts=[ast.Name(id=n_state, ctx=ast.Load())], ctx=ast.Load()),
+                ),
+            ]
+
+        blob_elts: list[ast.expr] = []
+        seed_elts: list[ast.expr] = []
+        flag_elts: list[ast.expr] = []
+        mode_elts: list[ast.expr] = []
+        chain_state = chain_seed
+        for data, seed, is_str in self.entries:
+            # 条目级二次变换：密文结构因条目而异，瓦解统一的密文签名
+            mode = self.rng.randrange(6)
+            if mode == 1:  # 反转
+                plain = data[::-1]
+            elif mode == 2:  # 滚动加法（密钥取种子低 8 位）
+                k8 = seed & 255
+                plain = bytes((b + j + k8) & 255 for j, b in enumerate(data))
+            elif mode == 3:  # 位置异或
+                plain = bytes(b ^ ((j * 31 + 7) & 255) for j, b in enumerate(data))
+            elif mode == 4:  # 字节位循环左移（r 由种子位 8-10 派生，1..7）
+                r4 = ((seed >> 8) % 7) + 1
+                plain = bytes(((b << r4) & 255) | (b >> (8 - r4)) for b in data)
+            elif mode == 5:  # 奇偶交错（偶位在前，奇位在后）
+                plain = data[0::2] + data[1::2]
+            else:  # 恒等
+                plain = data
+            # 密钥派生混入按种子旋转的掩码分量（rotl32），非线性化种子-密钥关系
+            r8 = seed % 8
+            rot = ((mask << r8) | (mask >> (32 - r8))) & 0xFFFFFFFF
+            mix = (seed ^ mask ^ rot) ^ (chain_state if chain else 0)
+            stream = hashlib.shake_256(mix.to_bytes(16, "big")).digest(len(data))
+            blob_elts.append(ast.Constant(value=bytes(a ^ b for a, b in zip(plain, stream))))
+            seed_elts.append(self._obf_nonneg(seed))
+            flag_elts.append(ast.Constant(value=1 if is_str else 0))
+            mode_elts.append(ast.Constant(value=mode))
+            if chain:
+                # 链状态演化：依赖本条目**明文**，解码端逆变换还原后同步演化
+                chain_state = int.from_bytes(
+                    hashlib.shake_256(chain_state.to_bytes(16, "big") + data).digest(6), "big",
+                )
+            if mode:
+                self.extra_transforms += 1
+
+        # 解码函数写成内联状态机：状态号经随机仿射映射编码，
+        # 函数体不含任何字符串字面量，避免"解码器依赖自身"的循环。
+        raw_states = self.rng.sample(range(1, 1 << 16), 5)
+        a_mod = self.rng.randrange(1, 1 << 16) | 1
+        b_mod = self.rng.getrandbits(16)
+        modulus = 1 << 16
+        s_load, s_hit, s_dec, s_store, s_done = (
+            (a_mod * s + b_mod) % modulus for s in raw_states
+        )
+        rot_expr = f"(({mask_src}) << _r) | (({mask_src}) >> (32 - _r))"
+        # 密钥流分量：掩码旋转 + 可选链状态；整段自带前导 " ^ "
+        chain_mix = f" ^ (({rot_expr}) & 4294967295)"
+        if chain:
+            chain_mix += f" ^ ({n_state}[0])"
+
+        def _sm_body(pad: int) -> str:
+            """状态机体；pad 为 if/elif/else 行的缩进空格数。"""
+            p, b = " " * pad, " " * (pad + 4)
+            evolve_line = (
+                f"{b}{n_state}[0] = int.from_bytes({self.n_hash}.shake_256("
+                f"{n_state}[0].to_bytes(16) + _v).digest(6))\n"
+                if chain else ""
+            )
+            return (
+                f"{p}if _s == {s_load}:\n"
+                f"{b}_v = {self.n_cache}.get(_q)\n"
+                f"{b}_s = {s_dec} if _v is None else {s_done}\n"
+                f"{p}elif _s == {s_dec}:\n"
+                f"{b}_d = {self.n_blobs}[_q]\n"
+                f"{b}_r = {self.n_seeds}[_q] % 8\n"
+                f"{b}_k = {self.n_hash}.shake_256(({self.n_seeds}[_q] ^ {mask_src}"
+                f"{chain_mix}).to_bytes(16)).digest(len(_d))\n"
+                f"{b}_v = bytes(_a ^ _b for _a, _b in zip(_d, _k))\n"
+                f"{b}if {self.n_tmode}[_q] == 1:\n"
+                f"{b}    _v = _v[::-1]\n"
+                f"{b}elif {self.n_tmode}[_q] == 2:\n"
+                f"{b}    _v = bytes((_q2 - _p2 - ({self.n_seeds}[_q] & 255)) & 255 for _p2, _q2 in enumerate(_v))\n"
+                f"{b}elif {self.n_tmode}[_q] == 3:\n"
+                f"{b}    _v = bytes(_q2 ^ ((_p2 * 31 + 7) & 255) for _p2, _q2 in enumerate(_v))\n"
+                f"{b}elif {self.n_tmode}[_q] == 4:\n"
+                f"{b}    _r4 = (({self.n_seeds}[_q] >> 8) % 7) + 1\n"
+                f"{b}    _v = bytes(((_q2 >> _r4) | ((_q2 << (8 - _r4)) & 255)) & 255 for _q2 in _v)\n"
+                f"{b}elif {self.n_tmode}[_q] == 5:\n"
+                f"{b}    _n5 = len(_v)\n"
+                f"{b}    _e5 = (_n5 + 1) // 2\n"
+                f"{b}    _v = bytes(_v[_j // 2] if _j % 2 == 0 else _v[_e5 + _j // 2] for _j in range(_n5))\n"
+                f"{b}_s = {s_store}\n"
+                f"{p}elif _s == {s_store}:\n"
+                f"{evolve_line}"
+                f"{b}if {self.n_flags}[_q]:\n"
+                f"{b}    _v = _v.decode()\n"
+                f"{b}{self.n_cache}[_q] = _v\n"
+                f"{b}_s = {s_done}\n"
+                f"{p}elif _s == {s_done}:\n"
+                f"{b}break\n"
+                f"{p}else:\n"
+                f"{b}raise RuntimeError('invalid pool state')\n"
+            )
+
+        if chain:
+            # 记忆链模式：单条目密钥依赖前序全部明文，按索引顺序回填解码。
+            # 乱序使用由回填循环自动补齐，链状态演化始终与编码顺序一致。
+            source = (
+                f"def {self.n_decoder}(_i):\n"
+                f"    def _one(_q):\n"
+                f"        if {self.n_cache}.get(_q) is None:\n"
+                f"            _s = {s_load}\n"
+                f"            while True:\n"
+                + _sm_body(16) +
+                f"            return {self.n_cache}[_q]\n"
+                f"        return {self.n_cache}[_q]\n"
+                f"    _p = 0\n"
+                f"    while _p < _i:\n"
+                f"        _one(_p)\n"
+                f"        _p += 1\n"
+                f"    return _one(_i)\n"
+            )
+        else:
+            source = (
+                f"def {self.n_decoder}(_i):\n"
+                f"    _s = {s_load}\n"
+                f"    while True:\n"
+                + _sm_body(8).replace("(_q)", "(_i)").replace("[_q]", "[_i]") +
+                f"    return _v\n"
+            )
+        decoder = ast.parse(source).body[0]
+
+        preamble: list[ast.stmt] = [
+            ast.Assign(
+                targets=[ast.Name(id=self.n_hash, ctx=ast.Store())],
+                value=ast.Call(
+                    func=ast.Name(id="__import__", ctx=ast.Load()),
+                    args=[ast.Constant(value="hashlib")],
+                    keywords=[],
+                ),
+            ),
+            *chain_stmts,
+            ast.Assign(
+                targets=[ast.Name(id=self.n_blobs, ctx=ast.Store())],
+                value=ast.List(elts=blob_elts, ctx=ast.Load()),
+            ),
+            ast.Assign(
+                targets=[ast.Name(id=self.n_seeds, ctx=ast.Store())],
+                value=ast.List(elts=seed_elts, ctx=ast.Load()),
+            ),
+            ast.Assign(
+                targets=[ast.Name(id=self.n_flags, ctx=ast.Store())],
+                value=ast.List(elts=flag_elts, ctx=ast.Load()),
+            ),
+            ast.Assign(
+                targets=[ast.Name(id=self.n_tmode, ctx=ast.Store())],
+                value=ast.List(elts=mode_elts, ctx=ast.Load()),
+            ),
+            ast.Assign(
+                targets=[ast.Name(id=self.n_cache, ctx=ast.Store())],
+                value=ast.Dict(keys=[], values=[]),
+            ),
+            *mask_stmts,
+            decoder,
+        ]
+        index = _module_preamble_end(tree.body)
+        tree.body[index:index] = preamble
+        return tree
+
+
+class ConstantPoolPass(PipelinePass):
+    """管线末端收尾：常量池 + 密钥拆分 + 字面量扫描。
+
+    在 CFG/间接化/导入隐藏/诱饵块全部完成之后运行，
+    把这些 pass 注入的裸字面量也一并收进池或做数字混淆。
+    """
+
+    name = "constant-pool"
+
+    def enabled(self, ctx: PassContext) -> bool:
+        obf = ctx.obfuscator
+        return bool(getattr(obf, "string_pool", False) or getattr(obf, "literal_sweep", False))
+
+    def run(self, tree: ast.Module, ctx: PassContext) -> ast.Module:
+        obf = ctx.obfuscator
+        pooling = bool(getattr(obf, "string_pool", False))
+        sweep_numbers = bool(getattr(obf, "literal_sweep", False))
+        key_split = bool(getattr(obf, "key_split", False))
+        pool_chain = bool(getattr(obf, "pool_chain", False))
+        rng = ctx.rng_for("pool")
+
+        exempt = _collect_pool_exempt_nodes(tree)
+        transformer = _PoolTransformer(obf, ctx, rng, pooling, sweep_numbers, exempt)
+        tree = transformer.visit(tree)
+        if pooling and transformer.entries:
+            tree = transformer.build_pool_module(tree, key_split, pool_chain)
+        ctx.stats["strings_pooled"] = ctx.stats.get("strings_pooled", 0) + transformer.pooled_count
+        ctx.stats["sweep_numbers"] = ctx.stats.get("sweep_numbers", 0) + transformer.number_count
+        ctx.stats["pool_transforms"] = ctx.stats.get("pool_transforms", 0) + transformer.extra_transforms
+        return tree
+
+
+# ============================================================
 # 可用开关与档位组合
 # ============================================================
 
@@ -4608,6 +7301,13 @@ _ALL_OPTIONS: dict[str, str] = {
     "dynamic-attrs": "dynamic_attrs",
     "scramble-annotations": "scramble_annotations",
     "fstring-obfuscate": "fstring_obfuscate",
+    "string-pool": "string_pool",
+    "key-split": "key_split",
+    "pool-chain": "pool_chain",
+    "literal-sweep": "literal_sweep",
+    "mba": "mba",
+    "cfg-state-encode": "cfg_state_encode",
+    "exc-flow": "exc_flow",
 }
 
 
@@ -4709,9 +7409,19 @@ def obfuscate_file(
 # 命令行接口
 # ============================================================
 
+class _WordSafeHelpFormatter(HelpFormatter):
+    """避免 argparse 在连字符处拆开选项名（如 cfg-flatten 变成 cfg- / flatten）。"""
+
+    def _split_lines(self, text: str, width: int) -> list[str]:
+        return textwrap.wrap(
+            text, width, break_on_hyphens=False, break_long_words=False,
+        )
+
+
 def parse_args() -> Namespace:
     parser = ArgumentParser(
-        description=" Python 代码混淆器 — 三档强度：轻量 / 中度 / 重度",
+        description="Python 代码混淆器 — 三档强度：轻量 / 中度 / 重度",
+        formatter_class=_WordSafeHelpFormatter,
     )
     parser.add_argument("input", help="输入文件路径")
     parser.add_argument("-o", "--output", help="输出文件路径（默认: 输入文件名_obfuscated.py）")
@@ -4730,7 +7440,8 @@ def parse_args() -> Namespace:
             "junk-code, opaque-predicates, dead-code, "
             "control-flatten, cfg-flatten, function-split, call-indirect, import-hide, homoglyph-names, bool-obscure, "
             "expr-wrap, binop-wrap, conditional-wrap, dynamic-attrs, "
-            "string-multi-round, scramble-annotations, fstring-obfuscate。"
+            "string-multi-round, scramble-annotations, fstring-obfuscate, "
+            "string-pool, key-split, literal-sweep, pool-chain, mba, cfg-state-encode, exc-flow。"
             "前缀: +开启 -关闭 (无前缀=取反)。"
         ),
     )
@@ -4797,6 +7508,15 @@ def build_obfuscator(
         string_methods=preset["string-methods"],
         seed=seed,
         randomized_flatten=level == "heavy",
+        string_pool=preset.get("string-pool", False),
+        key_split=preset.get("key-split", False),
+        pool_chain=preset.get("pool-chain", False),
+        literal_sweep=preset.get("literal-sweep", False),
+        mba=preset.get("mba", False),
+        mba_depth=preset.get("mba-depth", 1),
+        cfg_state_encode=preset.get("cfg-state-encode", False),
+        exc_flow=preset.get("exc-flow", False),
+        deep_numbers=level != "light",
     )
     instance.level = level
     instance._config = ObfuscationConfig(
@@ -4879,6 +7599,13 @@ def main() -> int:
         ("attrs_dynamic", "动态属性"),
         ("annotations_scrambled", "类型注解剥离"),
         ("fstrings_obfuscated", "f-string混淆"),
+        ("strings_pooled", "常量池字符串"),
+        ("pool_transforms", "池条目二次变换"),
+        ("sweep_numbers", "字面量收尾整数"),
+        ("mba_rewrites", "MBA表达式改写"),
+        ("deep_numbers", "复合整数混淆"),
+        ("cfg.state_tables", "CFG状态表"),
+        ("cfg.exc_edges", "异常驱动跳转"),
     ]:
         v = obf.stats.get(key, 0)
         if v:
