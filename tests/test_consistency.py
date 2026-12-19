@@ -64,6 +64,7 @@ class CliHelpTest(unittest.TestCase):
     def test_help_lists_every_option(self) -> None:
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         completed = subprocess.run(
             [sys.executable, str(ROOT / "pyobfuscator.py"), "--help"],
             cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", timeout=120, env=env,
@@ -92,11 +93,11 @@ class ReadmeClaimTest(unittest.TestCase):
         "13 种可链式方法",
         "14 种整数混淆方法",
         "5 种有效浮点混淆方法",
-        "38 种不透明谓词基础模式",
+        "锚点混合不透明谓词",
         "30 种垃圾代码模式",
         "17 种死代码伪造模式",
         "28 条混合布尔-算术恒等式",
-        "11 种恒真不变式",
+        "锚点混合守卫",
         "32 个混淆选项",
     )
 

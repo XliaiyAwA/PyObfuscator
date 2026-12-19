@@ -81,6 +81,17 @@ print(math.copysign(1.0, negative), math.copysign(1.0, positive), negative == po
 SIGNED_ZERO_EXPECTED = "-1.0 1.0 True\n"
 
 
+class FStringTest(unittest.TestCase):
+    def test_shadowed_conversions_and_format_specs(self) -> None:
+        source = 'f"{x!r}{x!a}{x!s}{x:!>5}{x::>5}{x:}{x:>{width}}"'
+        namespace = dict(x="中", width=4, repr=None, ascii=None, str=None)
+        expected = eval_expr(ast.parse(source, mode="eval").body, namespace)
+        engine = P.Obfuscator(fstring_obfuscate=True, var_rename=False, seed=0)
+        result = engine.visit(ast.parse(source, mode="eval").body)
+        self.assertIsInstance(result, ast.Call)
+        self.assertEqual(eval_expr(result, namespace), expected)
+
+
 class ContainerSingleEvaluationTest(unittest.TestCase):
     """容器切分必须只求值一次（回归：deepcopy 双份元素导致副作用执行两次）。"""
 
@@ -167,6 +178,129 @@ class ReproducibilityTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertNotEqual(first, different)
         self.assertEqual(run_module(first), "5\n")
+
+
+def identical_compares(source: str) -> list[str]:
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Compare) and len(node.comparators) == 1:
+            if ast.dump(node.left) == ast.dump(node.comparators[0]):
+                found.append(ast.dump(node))
+    return found
+
+
+class SideEffectAndPoolTest(unittest.TestCase):
+    MBA_SRC = (
+        "log = []\n"
+        "def grab(value):\n"
+        "    log.append(value)\n"
+        "    return value\n"
+        "print(len(grab([1, 2])) + len(grab([3, 4, 5])))\n"
+        "print(log)\n"
+    )
+    PRED_SRC = (
+        "n = 0\n"
+        "def tick():\n"
+        "    global n\n"
+        "    n += 1\n"
+        "    return True\n"
+        "def choose(flag):\n"
+        "    if tick() and flag:\n"
+        "        return 1\n"
+        "    return 0\n"
+        "print(choose(True), choose(False), n)\n"
+    )
+    FOR_SRC = (
+        "n = 0\n"
+        "def items():\n"
+        "    global n\n"
+        "    n += 1\n"
+        "    return [1, 2, 3]\n"
+        "total = 0\n"
+        "for value in items():\n"
+        "    total += value\n"
+        "print(total, n)\n"
+    )
+    POOL_SRC = (
+        "first = \"hello \\u4e2d\"\n"
+        "second = b\"xy\"\n"
+        "third = \"tail\"\n"
+        "print(third, first, second)\n"
+    )
+    FLOW_SRC = (
+        "def accumulate(limit):\n"
+        "    total = 0\n"
+        "    for i in range(limit):\n"
+        "        if i == 4:\n"
+        "            break\n"
+        "        if i % 2 == 0:\n"
+        "            continue\n"
+        "        total += i\n"
+        "    return total\n"
+        "def signed(value):\n"
+        "    if value < 0:\n"
+        "        raise ValueError(\"no\")\n"
+        "    return value\n"
+        "print(accumulate(7))\n"
+        "try:\n"
+        "    signed(-2)\n"
+        "except ValueError:\n"
+        "    print(\"raised\")\n"
+        "print(signed(3))\n"
+    )
+    GEN_SRC = (
+        "def gen(n):\n"
+        "    for i in range(n):\n"
+        "        yield i\n"
+        "print(list(gen(4)))\n"
+    )
+
+    def test_mba_and_control_do_not_repeat_side_effects(self) -> None:
+        expected = {
+            self.MBA_SRC: "5\n[[1, 2], [3, 4, 5]]\n",
+            self.PRED_SRC: "1 0 2\n",
+            self.FOR_SRC: "6 1\n",
+        }
+        for level in ("standard", "heavy"):
+            for seed in (1, 4, 9):
+                for source, want in expected.items():
+                    with self.subTest(level=level, seed=seed, source=source[:12]):
+                        engine = P.build_obfuscator(level, seed=seed)
+                        self.assertEqual(run_module(engine.obfuscate(source)), want)
+
+    def test_integer_leaves_keep_value(self) -> None:
+        engine = P.build_obfuscator("standard", seed=5)
+        for value in (0, 1, -4, 17, 1000003):
+            node = engine._obfuscate_int_expr(value)
+            self.assertEqual(eval_expr(node, {}), value)
+
+    def test_pool_roundtrip_and_signature(self) -> None:
+        plain = run_module(self.POOL_SRC)
+        for level in ("standard", "heavy"):
+            for seed in (1, 7, 42):
+                with self.subTest(level=level, seed=seed):
+                    first = P.build_obfuscator(level, seed=seed).obfuscate(self.POOL_SRC)
+                    second = P.build_obfuscator(level, seed=seed).obfuscate(self.POOL_SRC)
+                    self.assertEqual(first, second)
+                    self.assertEqual(run_module(first), plain)
+                    self.assertNotIn("281474976710655", first)
+                    self.assertNotIn("invalid pool state", first)
+
+    def test_exc_flow_preserves_behavior_and_skips_generators(self) -> None:
+        expected = run_module(self.FLOW_SRC)
+        for seed in (2, 8):
+            engine = P.build_obfuscator("heavy", opt="+exc-flow", seed=seed)
+            self.assertEqual(run_module(engine.obfuscate(self.FLOW_SRC)), expected)
+        generator = P.build_obfuscator("heavy", opt="+exc-flow,-function-split,-call-indirect", seed=3)
+        output = generator.obfuscate(self.GEN_SRC)
+        self.assertEqual(run_module(output), "[0, 1, 2, 3]\n")
+        self.assertEqual(generator.stats.get("cfg.exc_edges", 0), 0)
+
+    def test_predicates_are_not_reflexive(self) -> None:
+        source = "def f(x):\n    if x:\n        return x + 1\n    return 0\nprint(f(2))\n"
+        output = P.build_obfuscator("standard", seed=11).obfuscate(source)
+        self.assertEqual(identical_compares(output), [])
+        self.assertEqual(run_module(output), "3\n")
 
 
 if __name__ == "__main__":
